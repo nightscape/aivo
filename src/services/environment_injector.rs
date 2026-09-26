@@ -103,6 +103,11 @@ pub struct TierUpstream {
 /// "set" → API-key mode).
 pub(crate) const AIVO_INTERNAL_ENV_UNSET: &str = "_AIVO_INTERNAL_ENV_UNSET";
 
+/// Carriers for the Claude-login credential between the injector and
+/// `launch_runtime::prepare_claude_login_slot`, which removes both before spawn.
+pub(crate) const AIVO_CLAUDE_LOGIN_CREDS: &str = "AIVO_CLAUDE_LOGIN_CREDS";
+pub(crate) const AIVO_CLAUDE_LOGIN_KEY_ID: &str = "AIVO_CLAUDE_LOGIN_KEY_ID";
+
 /// Per-launch loopback auth token carrier. The same value is injected as the
 /// child's API key, read by `launch_runtime` into each router's
 /// `expected_token`, then stripped before spawn — so the child holds only the
@@ -159,7 +164,7 @@ fn ensure_google_version_suffix(base_url: &str) -> String {
 
 impl EnvironmentInjector {
     fn should_disable_claude_nonessential_traffic(key: &ApiKey) -> bool {
-        !key.is_claude_oauth() && !is_official_anthropic_endpoint(&key.base_url)
+        !key.is_claude_subscription() && !is_official_anthropic_endpoint(&key.base_url)
     }
 
     /// Creates a new EnvironmentInjector
@@ -410,6 +415,42 @@ impl EnvironmentInjector {
                     env.insert(slot.to_string(), anthropic_model.clone());
                 }
             }
+            return env;
+        }
+
+        if key.is_claude_login() {
+            // The router path is rejected in `run.rs::resolve_claude_slots`,
+            // because ANTHROPIC_BASE_URL turns off Remote Control — the reason
+            // login keys exist. Assert rather than silently drop the tiers.
+            assert!(
+                overrides.tier_upstreams.is_empty(),
+                "per-tier routing with a Claude login key must be rejected in \
+                 run.rs::resolve_claude_slots before reaching the injector"
+            );
+            let mut env = HashMap::new();
+            // `prepare_runtime_env` consumes these, writes the credential into
+            // the key's slot, and replaces them with
+            // CLAUDE_SECURESTORAGE_CONFIG_DIR. They never reach the child.
+            env.insert(
+                AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+                key.key.as_str().to_string(),
+            );
+            env.insert(AIVO_CLAUDE_LOGIN_KEY_ID.to_string(), key.id.clone());
+            env.insert(
+                AIVO_INTERNAL_ENV_UNSET.to_string(),
+                crate::services::claude_login::SHADOWING_ENV_VARS.join(","),
+            );
+            if let Some(model) = model {
+                let normalized = anthropic_native_model_name(model);
+                let anthropic_model = match overrides.max_context.as_deref() {
+                    Some(tag) => format!("{normalized}[{tag}]"),
+                    None => normalized,
+                };
+                for slot in CLAUDE_DEFAULT_MODEL_SLOTS {
+                    env.insert(slot.to_string(), anthropic_model.clone());
+                }
+            }
+            Self::apply_claude_slot_overrides(&mut env, overrides, true);
             return env;
         }
 
@@ -1986,6 +2027,67 @@ mod tests {
         );
         assert_eq!(env.get("AIVO_USE_ANTHROPIC_TO_OPENAI_ROUTER"), None);
         assert_eq!(env.get("AIVO_ANTHROPIC_TO_OPENAI_ROUTER_TIERS_JSON"), None);
+    }
+
+    fn claude_login_key() -> ApiKey {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
+        ApiKey::new_with_protocol(
+            "loginid".into(),
+            "sub-a".into(),
+            CLAUDE_LOGIN_SENTINEL.into(),
+            None,
+            r#"{"oauth":{"accessToken":"at","refreshToken":"rt"},"accountUuid":"acct-1","addedAt":"2026-01-01T00:00:00Z"}"#
+                .into(),
+        )
+    }
+
+    #[test]
+    fn for_claude_login_hands_the_credential_to_the_launcher_not_the_child() {
+        let env =
+            EnvironmentInjector::new().for_claude(&claude_login_key(), Some("claude-opus-4-6"));
+        // The launcher writes the slot and sets CLAUDE_SECURESTORAGE_CONFIG_DIR;
+        // the injector only carries the credential there.
+        assert!(env.contains_key("AIVO_CLAUDE_LOGIN_CREDS"));
+        assert_eq!(
+            env.get("AIVO_CLAUDE_LOGIN_KEY_ID"),
+            Some(&"loginid".to_string())
+        );
+        assert!(!env.contains_key("CLAUDE_SECURESTORAGE_CONFIG_DIR"));
+        // Direct to Anthropic: routing would turn off Remote Control.
+        assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+        assert!(!env.contains_key("AIVO_USE_ANTHROPIC_TO_OPENAI_ROUTER"));
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL"),
+            Some(&"claude-opus-4-6".to_string())
+        );
+    }
+
+    #[test]
+    fn for_claude_login_unsets_every_shadowing_auth_var() {
+        let env = EnvironmentInjector::new().for_claude(&claude_login_key(), None);
+        let unset = env
+            .get(AIVO_INTERNAL_ENV_UNSET)
+            .expect("login path must request env_remove");
+        for name in crate::services::claude_login::SHADOWING_ENV_VARS {
+            assert!(unset.contains(name), "{name} not unset: {unset}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "run.rs::resolve_claude_slots")]
+    fn for_claude_login_refuses_to_silently_drop_tier_routing() {
+        let overrides = ClaudeModelOverrides {
+            tier_upstreams: vec![TierUpstream {
+                model: "glm-4.6".into(),
+                key_id: "other".into(),
+            }],
+            ..Default::default()
+        };
+        let _ = EnvironmentInjector::new().for_claude_with_overrides(
+            &claude_login_key(),
+            Some("claude-opus-4-6"),
+            &overrides,
+        );
     }
 
     #[test]

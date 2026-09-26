@@ -14,11 +14,51 @@ pub const CLAUDE_OAUTH_SENTINEL: &str = "claude-oauth";
 /// Beta flag Anthropic requires on OAuth-authenticated inference requests.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 
+pub const DEFAULT_UPSTREAM: &str = "https://api.anthropic.com";
+
 /// Native upstream for Claude-subscription passthrough requests.
 /// `AIVO_CLAUDE_OAUTH_UPSTREAM` overrides it (test seam).
+///
+/// The override is validated once at startup by [`validate_upstream_override`],
+/// so an unusable value has already become a user error by the time any request
+/// is built; the debug assertion here only pins that ordering.
 pub fn upstream_base_url() -> String {
-    std::env::var("AIVO_CLAUDE_OAUTH_UPSTREAM")
-        .unwrap_or_else(|_| "https://api.anthropic.com".to_string())
+    match std::env::var("AIVO_CLAUDE_OAUTH_UPSTREAM") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            debug_assert!(
+                checked_upstream(raw.trim()).is_ok(),
+                "AIVO_CLAUDE_OAUTH_UPSTREAM must be validated at startup"
+            );
+            raw.trim().to_string()
+        }
+        _ => DEFAULT_UPSTREAM.to_string(),
+    }
+}
+
+/// Startup gate for `AIVO_CLAUDE_OAUTH_UPSTREAM`. Run before anything spawns
+/// `claude` or builds a request, so a bad value is a plain user error rather
+/// than a failure deep in a request path.
+pub fn validate_upstream_override() -> Result<()> {
+    match std::env::var("AIVO_CLAUDE_OAUTH_UPSTREAM") {
+        Ok(raw) if !raw.trim().is_empty() => checked_upstream(raw.trim()).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// `Ok` for https anywhere and http on loopback; `Err` otherwise.
+pub fn checked_upstream(raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw)
+        .with_context(|| format!("AIVO_CLAUDE_OAUTH_UPSTREAM is not a URL: {raw}"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let loopback = matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost");
+    match parsed.scheme() {
+        "https" => Ok(raw.to_string()),
+        "http" if loopback => Ok(raw.to_string()),
+        _ => anyhow::bail!(
+            "AIVO_CLAUDE_OAUTH_UPSTREAM must be https, or http on loopback — \
+             a Claude subscription bearer must not travel in clear text to {host}"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,7 +167,7 @@ fn prompt_before_browser_open() {
 /// Resolve to a spawnable path so Windows finds npm's `claude.cmd` shim
 /// (`CreateProcess` only auto-appends `.exe`); bare-name fallback preserves
 /// the `ClaudeNotFound` path.
-fn resolve_program(binary: &str, dirs: &[std::path::PathBuf]) -> std::ffi::OsString {
+pub(crate) fn resolve_program(binary: &str, dirs: &[std::path::PathBuf]) -> std::ffi::OsString {
     crate::services::path_search::find_in_dirs(binary, dirs)
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| binary.into())
@@ -251,6 +291,37 @@ mod tests {
     #[test]
     fn sentinel_value_is_stable() {
         assert_eq!(CLAUDE_OAUTH_SENTINEL, "claude-oauth");
+    }
+
+    #[test]
+    fn upstream_override_allows_https_and_loopback_http_only() {
+        for ok in [
+            "https://api.anthropic.com",
+            "https://proxy.internal.example",
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "http://[::1]:9000",
+        ] {
+            assert_eq!(checked_upstream(ok).unwrap(), ok, "rejected {ok}");
+        }
+        // Clear text to a remote host would hand a full-scope subscription
+        // bearer to anyone on the path.
+        for bad in [
+            "http://api.anthropic.com",
+            "http://evil.example",
+            "http://10.0.0.5:8080",
+            "ftp://api.anthropic.com",
+            "not a url",
+        ] {
+            let err = checked_upstream(bad)
+                .map(|_| String::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("AIVO_CLAUDE_OAUTH_UPSTREAM"),
+                "accepted {bad}: {err}"
+            );
+        }
     }
 
     #[test]

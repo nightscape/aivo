@@ -684,6 +684,108 @@ struct AddKeyOptions<'a> {
     name: Option<&'a str>,
     base_url: Option<&'a str>,
     key: Option<&'a str>,
+    /// `--login`: Claude only, a full subscription login rather than a setup token.
+    login: bool,
+}
+
+/// The sign-in flows `keys add <name>` can select by name instead of taking the
+/// name as a key label. One table, so the picker and `--login` agree on what
+/// counts as "another provider".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SignIn {
+    Ollama,
+    Copilot,
+    Codex,
+    Claude,
+    Grok,
+    Kimi,
+    Cursor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProviderChoice {
+    Known(usize),
+    Copilot,
+    CodexOAuth,
+    ClaudeLogin,
+    ClaudeOAuth,
+    GrokOAuth,
+    KimiOAuth,
+    Cursor,
+    Ollama,
+    Custom,
+}
+
+/// The picker entry `keys add <name>` preselects. The only mapping from a name
+/// to a picker entry, so a test of it is a test of what the picker does.
+fn preselected_provider_choice(name: &str) -> Option<ProviderChoice> {
+    sign_in_selector(name).map(|sel| match sel {
+        SignIn::Ollama => ProviderChoice::Ollama,
+        SignIn::Copilot => ProviderChoice::Copilot,
+        SignIn::Codex => ProviderChoice::CodexOAuth,
+        // The setup token, not the subscription login: that one is reached from
+        // the list or with `--login`.
+        SignIn::Claude => ProviderChoice::ClaudeOAuth,
+        SignIn::Grok => ProviderChoice::GrokOAuth,
+        SignIn::Kimi => ProviderChoice::KimiOAuth,
+        SignIn::Cursor => ProviderChoice::Cursor,
+    })
+}
+
+fn sign_in_selector(name: &str) -> Option<SignIn> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ollama" => Some(SignIn::Ollama),
+        "copilot" => Some(SignIn::Copilot),
+        "codex" => Some(SignIn::Codex),
+        "claude" => Some(SignIn::Claude),
+        "grok" | "supergrok" => Some(SignIn::Grok),
+        "kimi" | "kimi-code" => Some(SignIn::Kimi),
+        "cursor" => Some(SignIn::Cursor),
+        _ => None,
+    }
+}
+
+/// Why `name` cannot be the key name of a `--login` add, if it cannot: it
+/// selects a different provider, so honouring `--login` would sign in to Claude
+/// and then store the key under that provider's name.
+fn login_flag_provider_conflict(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match sign_in_selector(name) {
+        Some(SignIn::Claude) | None => {}
+        Some(_) => return Some(format!("'{name}' selects a different sign-in")),
+    }
+    // providers.json, the same lookup `keys add <name>` uses to hoist matches.
+    crate::services::known_providers::find_by_name_substring(name)
+        .map(|p| format!("'{name}' matches the provider {}", p.name))
+}
+
+/// `claude --version`, for the self-check error: the CC version is the first
+/// thing to report when its credential-slot behaviour changes.
+async fn claude_cli_version() -> String {
+    let program = crate::services::claude_oauth::resolve_program(
+        "claude",
+        &crate::services::path_search::collect_path_dirs(),
+    );
+    match tokio::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+    {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                "(version unknown)".to_string()
+            } else {
+                text
+            }
+        }
+        Err(_) => "(version unknown)".to_string(),
+    }
 }
 
 fn plural(n: usize) -> &'static str {
@@ -768,6 +870,10 @@ const CODEX_OAUTH_INFO: (&str, &str) = (
 const CLAUDE_OAUTH_INFO: (&str, &str) = (
     "Claude Code (Anthropic)",
     "sign in to your Anthropic account — multiple accounts supported",
+);
+const CLAUDE_LOGIN_INFO: (&str, &str) = (
+    "Claude Code login (Anthropic)",
+    "full subscription sign-in — Remote Control and MCP connectors work",
 );
 const CURSOR_INFO: (&str, &str) = (
     "Cursor",
@@ -1297,6 +1403,7 @@ impl KeysCommand {
             name: keys_args.name.as_deref(),
             base_url: keys_args.base_url.as_deref(),
             key: keys_args.key.as_deref(),
+            login: keys_args.login,
         };
 
         match action {
@@ -2383,19 +2490,6 @@ impl KeysCommand {
     /// `name` is the pre-collected key name (may be empty — each arm supplies
     /// its own default when empty).
     async fn interactive_add(&self, name: &str) -> Result<ExitCode> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum ProviderChoice {
-            Known(usize),
-            Copilot,
-            CodexOAuth,
-            ClaudeOAuth,
-            GrokOAuth,
-            KimiOAuth,
-            Cursor,
-            Ollama,
-            Custom,
-        }
-
         let providers = crate::services::known_providers::all();
 
         let ollama_base_url = crate::services::ollama::ollama_openai_base_url();
@@ -2415,8 +2509,12 @@ impl KeysCommand {
                     "OpenAI Codex (ChatGPT)",
                     "browser login — multi-account".to_string(),
                 ),
+                ProviderChoice::ClaudeLogin => (
+                    "Claude Code login (Anthropic)",
+                    "subscription login — Remote Control works".to_string(),
+                ),
                 ProviderChoice::ClaudeOAuth => (
-                    "Claude Code (Anthropic)",
+                    "Claude Code setup token (Anthropic)",
                     "browser login — multi-account".to_string(),
                 ),
                 ProviderChoice::GrokOAuth => (
@@ -2454,20 +2552,10 @@ impl KeysCommand {
                 .collect()
         };
 
-        let hoisted_special: Option<ProviderChoice> = if name.is_empty() {
-            None
-        } else {
-            match name.trim().to_ascii_lowercase().as_str() {
-                "ollama" => Some(ProviderChoice::Ollama),
-                "copilot" => Some(ProviderChoice::Copilot),
-                "codex" => Some(ProviderChoice::CodexOAuth),
-                "claude" => Some(ProviderChoice::ClaudeOAuth),
-                "grok" | "supergrok" => Some(ProviderChoice::GrokOAuth),
-                "kimi" | "kimi-code" => Some(ProviderChoice::KimiOAuth),
-                "cursor" => Some(ProviderChoice::Cursor),
-                _ => None,
-            }
-        };
+        // `aivo keys add claude` keeps preselecting the setup-token flow, the
+        // simpler path; the subscription login is the entry below it and
+        // `--login`.
+        let hoisted_special: Option<ProviderChoice> = preselected_provider_choice(name);
 
         // Hoist matched entries right after Custom URL so users can pick among
         // ambiguous matches (e.g. "bedrock" → Mantle + Runtime) without
@@ -2496,6 +2584,7 @@ impl KeysCommand {
             ProviderChoice::Ollama,
             ProviderChoice::Copilot,
             ProviderChoice::CodexOAuth,
+            ProviderChoice::ClaudeLogin,
             ProviderChoice::ClaudeOAuth,
             ProviderChoice::GrokOAuth,
             ProviderChoice::KimiOAuth,
@@ -2544,6 +2633,7 @@ impl KeysCommand {
             ProviderChoice::Known(i) => self.add_known_provider(name, &providers[i]).await,
             ProviderChoice::Copilot => self.add_copilot_interactive(name).await,
             ProviderChoice::CodexOAuth => self.add_codex_oauth_interactive(name).await,
+            ProviderChoice::ClaudeLogin => self.add_claude_login_interactive(name).await,
             ProviderChoice::ClaudeOAuth => self.add_claude_oauth_interactive(name).await,
             ProviderChoice::GrokOAuth => self.add_grok_oauth_interactive(name).await,
             ProviderChoice::KimiOAuth => self.add_kimi_oauth_interactive(name).await,
@@ -2784,6 +2874,259 @@ impl KeysCommand {
         )
         .await?;
         Ok(ExitCode::Success)
+    }
+
+    /// `--login` is Claude-only. A bare name is taken as the key name, so this
+    /// only has to turn away the flag on another provider.
+    async fn add_login_flag(
+        &self,
+        name: Option<&str>,
+        add_options: &AddKeyOptions<'_>,
+    ) -> Result<ExitCode> {
+        let reject = |what: &str| {
+            eprintln!(
+                "{} --login is only for Claude ({what}).",
+                style::red("Error:")
+            );
+            eprintln!(
+                "  {} Run {} for a full subscription login.",
+                style::dim("hint:"),
+                style::cyan("aivo keys add claude --login")
+            );
+        };
+        if add_options.base_url.is_some() || add_options.key.is_some() {
+            reject("--base-url / --api-key describe a different provider");
+            return Ok(ExitCode::UserError);
+        }
+        let name = name.unwrap_or("").trim();
+        if let Some(conflict) = login_flag_provider_conflict(name) {
+            reject(&conflict);
+            return Ok(ExitCode::UserError);
+        }
+        // "claude" is the provider selector, not a chosen key name — the name
+        // then comes from the account's email.
+        let key_name = if name.eq_ignore_ascii_case("claude") {
+            ""
+        } else {
+            name
+        };
+        self.add_claude_login_interactive(key_name).await
+    }
+
+    /// Full Claude subscription sign-in. `claude auth login --claudeai` runs the
+    /// OAuth flow into a throwaway credential slot; aivo reads the credential
+    /// out, names the key after the account, and moves it into the key's
+    /// persistent slot. Multiple accounts are allowed — one key each — but the
+    /// same account twice is not.
+    async fn add_claude_login_interactive(&self, name: &str) -> Result<ExitCode> {
+        use crate::services::claude_login::LoginError;
+        use crate::services::claude_slot::Slot;
+
+        keys_ui::provider_info(CLAUDE_LOGIN_INFO.0, CLAUDE_LOGIN_INFO.1);
+
+        let config_dir = self.session_store.config_dir().to_path_buf();
+        // An interrupted earlier attempt can leave a throwaway slot holding a
+        // live credential; clear those before making another.
+        crate::services::claude_slot::sweep_stale_temp_slots(&config_dir).await;
+
+        // Constructed before the browser flow: a config path that cannot name a
+        // credential store must fail before a credential exists.
+        let temp = match Slot::temp(&config_dir) {
+            Ok(temp) => temp,
+            Err(e) => {
+                eprintln!("{} {e}", style::red("Error:"));
+                return Ok(ExitCode::UserError);
+            }
+        };
+
+        keys_ui::step_header(
+            3,
+            3,
+            "Sign in",
+            "running `claude auth login --claudeai` — follow the browser prompt",
+        );
+
+        // The guard spans everything from here until the credential is in the
+        // key's own slot, so a signal at any point — browser flow, profile
+        // fetch, store write — returns an error and lets `temp` drop.
+        let outcome = crate::services::claude_login::with_interrupt_guard(self.claude_login_into(
+            temp.slot(),
+            name,
+            &config_dir,
+        ))
+        .await;
+        // `temp` drops here, taking the throwaway credential with it.
+        drop(temp);
+        match outcome {
+            Ok(code) => Ok(code),
+            Err(e) => {
+                eprintln!("{} {e}", style::red("Error:"));
+                Ok(match &e {
+                    LoginError::Other(_) => ExitCode::UserError,
+                    other => other.exit_code(),
+                })
+            }
+        }
+    }
+
+    async fn claude_login_into(
+        &self,
+        temp: &crate::services::claude_slot::Slot,
+        name: &str,
+        config_dir: &std::path::Path,
+    ) -> Result<ExitCode, crate::services::claude_login::LoginError> {
+        use crate::services::claude_login::{
+            CLAUDE_LOGIN_SENTINEL, ClaudeLoginCredential, LoginError, fetch_profile,
+            read_slot_oauth, spawn_interactive_login,
+        };
+        use crate::services::claude_slot::Slot;
+
+        spawn_interactive_login(temp.dir()).await?;
+        let oauth = read_slot_oauth(temp)
+            .await
+            .map_err(LoginError::Other)?
+            .ok_or(LoginError::SlotEmpty)?;
+        let access_token = Zeroizing::new(
+            oauth
+                .get("accessToken")
+                .and_then(serde_json::Value::as_str)
+                .filter(|t| !t.is_empty())
+                .ok_or(LoginError::SlotEmpty)?
+                .to_string(),
+        );
+
+        // Identity comes from the API, not `claude auth status`: that command's
+        // email can come from the user's global ~/.claude.json.
+        let credential = ClaudeLoginCredential::new(
+            oauth,
+            fetch_profile(
+                &crate::services::claude_oauth::upstream_base_url(),
+                access_token.as_str(),
+            )
+            .await?,
+        );
+
+        if let Some(existing) = self
+            .existing_login_key_for(&credential)
+            .await
+            .map_err(LoginError::Other)?
+        {
+            eprintln!(
+                "{} Account {} is already stored as key '{}'.",
+                style::yellow("Note:"),
+                credential.display_account(),
+                existing
+            );
+            return Ok(ExitCode::UserError);
+        }
+
+        let final_name = if name.is_empty() {
+            self.unique_key_name(credential.suggested_key_name()).await
+        } else {
+            name.to_string()
+        };
+        let creds_json = credential.to_json().map_err(LoginError::Other)?;
+        let id = self
+            .session_store
+            .add_key_with_protocol(
+                &final_name,
+                CLAUDE_LOGIN_SENTINEL,
+                None,
+                creds_json.as_str(),
+            )
+            .await
+            .map_err(LoginError::Other)?;
+
+        // From here the key exists, so every failure path must undo it — one
+        // cleanup, not a copy per branch.
+        match self
+            .install_claude_login_slot(config_dir, &id, &credential)
+            .await
+        {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = self.session_store.delete_key(&id).await;
+                if let Ok(slot) = Slot::for_key(config_dir, &id) {
+                    let _ = slot.delete().await;
+                }
+                return Err(e);
+            }
+        }
+
+        self.finalize_add(
+            &id,
+            &final_name,
+            "Signed in to Claude Code (subscription)",
+            Some((
+                "aivo claude",
+                "(Remote Control and MCP connectors work with this account)",
+            )),
+        )
+        .await
+        .map_err(LoginError::Other)?;
+        Ok(ExitCode::Success)
+    }
+
+    /// Writes the credential into the key's persistent slot and proves Claude
+    /// Code can read it back.
+    async fn install_claude_login_slot(
+        &self,
+        config_dir: &std::path::Path,
+        id: &str,
+        credential: &crate::services::claude_login::ClaudeLoginCredential,
+    ) -> Result<(), crate::services::claude_login::LoginError> {
+        use crate::services::claude_login::{LoginError, OAUTH_FIELD, verify_slot_logged_in};
+        use crate::services::claude_slot::Slot;
+
+        let slot = Slot::for_key(config_dir, id).map_err(LoginError::Other)?;
+        let oauth = credential.oauth.clone();
+        slot.modify(id, |blob, _| {
+            blob.insert(OAUTH_FIELD.to_string(), serde_json::Value::Object(oauth));
+            true
+        })
+        .await
+        .map_err(LoginError::Other)?;
+
+        // The one check that catches a change in Claude Code's credential-slot
+        // behaviour: Claude Code itself must see what aivo just wrote.
+        if !verify_slot_logged_in(slot.dir()).await? {
+            return Err(LoginError::SelfCheck {
+                version: claude_cli_version().await,
+            });
+        }
+        Ok(())
+    }
+
+    /// Name of the stored login key for the same account, if any. An
+    /// undecryptable login key is an error, not a silent skip: treating it as
+    /// "no match" would let the same account be stored twice.
+    async fn existing_login_key_for(
+        &self,
+        credential: &crate::services::claude_login::ClaudeLoginCredential,
+    ) -> Result<Option<String>> {
+        use crate::services::claude_login::ClaudeLoginCredential;
+
+        for mut key in self.session_store.get_keys().await? {
+            if !key.is_claude_login() {
+                continue;
+            }
+            SessionStore::decrypt_key_secret(&mut key).with_context(|| {
+                format!(
+                    "cannot read the stored Claude login key '{}', so aivo can't tell whether this account is already stored",
+                    key.display_name()
+                )
+            })?;
+            let stored = ClaudeLoginCredential::from_json(key.key.as_str()).with_context(|| {
+                format!(
+                    "stored Claude login key '{}' is unreadable",
+                    key.display_name()
+                )
+            })?;
+            if stored.same_account_as(credential) {
+                return Ok(Some(key.display_name().to_string()));
+            }
+        }
+        Ok(None)
     }
 
     /// Interactive SuperGrok / X Premium+ OAuth sign-in (device-code flow). The
@@ -3181,6 +3524,11 @@ impl KeysCommand {
             );
             return Ok(ExitCode::UserError);
         }
+        if add_options.login {
+            return self
+                .add_login_flag(add_options.name.or(provided_name), &add_options)
+                .await;
+        }
 
         // Defensive: a previously-crashed invocation may have left the terminal
         // in raw mode, which breaks backspace in the first prompt.
@@ -3461,6 +3809,40 @@ impl KeysCommand {
             return Ok(ExitCode::Success);
         }
 
+        // A Claude-login key owns a credential slot (keychain item + dir);
+        // leaving it behind would leave a live token on the machine.
+        // A login key owns a credential slot; if we cannot even name it, say so
+        // rather than removing the key and leaving a live token behind unnoticed.
+        let claude_slot_to_delete = if key_to_remove.is_claude_login() {
+            match crate::services::claude_slot::Slot::for_key(
+                self.session_store.config_dir(),
+                &key_to_remove.id,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(e) => {
+                    eprintln!(
+                        "{} Removing the key, but its Claude credential slot could not be \
+                         located, so it is left behind: {e}",
+                        style::yellow("Warning:")
+                    );
+                    eprintln!(
+                        "  {} {}",
+                        style::dim("remove it by hand under:"),
+                        style::cyan(
+                            crate::services::paths::claude_slots_dir(
+                                self.session_store.config_dir()
+                            )
+                            .display()
+                            .to_string()
+                        )
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Resolve any cursor shadow account before the key is gone, so the
         // shadow dir can be removed once deletion succeeds.
         let cursor_shadow_to_delete =
@@ -3480,6 +3862,21 @@ impl KeysCommand {
             let _ = self.session_store.remove_key_stats(&key_to_remove.id).await;
             if let Some(shadow) = cursor_shadow_to_delete {
                 let _ = shadow.delete();
+            }
+            if let Some(slot) = claude_slot_to_delete
+                && let Err(e) = slot.delete().await
+            {
+                // The slot still holds a live token, so say exactly how to
+                // remove it by hand. The command names the item, never a secret.
+                eprintln!(
+                    "{} Removed the key, but its Claude credential slot could not be deleted: {e}",
+                    style::yellow("Warning:")
+                );
+                eprintln!(
+                    "  {} {}",
+                    style::dim("remove it with:"),
+                    style::cyan(slot.manual_delete_hint())
+                );
             }
             println!(
                 "{} Removed key: {}",
@@ -3665,10 +4062,15 @@ fn print_help_add() {
         "Provider base URL (e.g. https://openrouter.ai/api/v1)",
     );
     keys_help_row("--api-key <key>", "Provider API key value");
+    keys_help_row(
+        "--login",
+        "Claude: full subscription login (Remote Control, MCP connectors)",
+    );
     println!();
     println!("{}", style::bold("Examples:"));
     println!("  {}", style::dim("aivo keys add"));
     println!("  {}", style::dim("aivo keys add openrouter"));
+    println!("  {}", style::dim("aivo keys add claude --login"));
     println!("  {}", style::dim("aivo keys add cursor --api-key key_…"));
     println!(
         "  {}",
@@ -3998,6 +4400,7 @@ mod tests {
             name: None,
             base_url: None,
             key: None,
+            login: false,
             all: false,
             ping: false,
             json: false,
@@ -4014,6 +4417,159 @@ mod tests {
     fn test_keys_command_creation() {
         let session_store = SessionStore::new();
         let _command = KeysCommand::new(session_store);
+    }
+
+    #[test]
+    fn login_flag_is_refused_for_any_other_provider() {
+        // A known provider from providers.json: the bug this pins is
+        // `keys add openrouter --login` signing in to Claude and storing the key
+        // named "openrouter".
+        for name in ["openrouter", "groq", "anthropic", "openai"] {
+            let conflict = login_flag_provider_conflict(name)
+                .unwrap_or_else(|| panic!("--login must be refused for {name}"));
+            assert!(conflict.contains(name), "{conflict}");
+        }
+        // Another sign-in flow, which is not in providers.json.
+        for name in [
+            "codex",
+            "grok",
+            "supergrok",
+            "kimi",
+            "cursor",
+            "copilot",
+            "ollama",
+        ] {
+            assert!(
+                login_flag_provider_conflict(name).is_some(),
+                "--login must be refused for {name}"
+            );
+        }
+        // Claude itself, and a plain key label, are fine.
+        assert!(login_flag_provider_conflict("claude").is_none());
+        assert!(login_flag_provider_conflict("").is_none());
+        assert!(login_flag_provider_conflict("work-max").is_none());
+    }
+
+    fn login_credential(account: &str) -> crate::services::claude_login::ClaudeLoginCredential {
+        crate::services::claude_login::ClaudeLoginCredential {
+            oauth: serde_json::Map::new(),
+            account_uuid: account.to_string(),
+            email: Some("dev@example.com".to_string()),
+            organization_uuid: Some("org-1".to_string()),
+            added_at: chrono::Utc::now(),
+        }
+    }
+
+    // Duplicate detection decides whether one account can be stored twice, so a
+    // login key it cannot read has to stop the add, not be passed over.
+    #[tokio::test]
+    async fn existing_login_key_errors_on_an_unparseable_login_key() {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::services::session_store::SessionStore::with_path(tmp.path().join("config.json"));
+        store
+            .add_key_with_protocol("broken", CLAUDE_LOGIN_SENTINEL, None, "not json")
+            .await
+            .unwrap();
+        let cmd = KeysCommand::new(store);
+
+        let err = cmd
+            .existing_login_key_for(&login_credential("acct-1"))
+            .await
+            .expect_err("an unreadable login key must stop the add")
+            .to_string();
+        assert!(err.contains("broken"), "{err}");
+    }
+
+    // Same for a key whose ciphertext cannot be decrypted at all.
+    #[tokio::test]
+    async fn existing_login_key_errors_on_an_undecryptable_login_key() {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let store = crate::services::session_store::SessionStore::with_path(path.clone());
+        store
+            .add_key_with_protocol("scrambled", CLAUDE_LOGIN_SENTINEL, None, "{}")
+            .await
+            .unwrap();
+
+        // Corrupt the ciphertext in place, keeping the version marker so the
+        // store still treats it as encrypted and tries (and fails) to decrypt.
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let secret = config["api_keys"][0]["key"]
+            .as_str()
+            .expect("stored key is a string");
+        let marker_end = secret.rfind(':').map(|i| i + 1).unwrap_or(0);
+        config["api_keys"][0]["key"] =
+            serde_json::Value::String(format!("{}!!!not-ciphertext!!!", &secret[..marker_end]));
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+
+        let cmd = KeysCommand::new(crate::services::session_store::SessionStore::with_path(
+            path,
+        ));
+        let err = cmd
+            .existing_login_key_for(&login_credential("acct-1"))
+            .await
+            .expect_err("an undecryptable login key must stop the add")
+            .to_string();
+        assert!(err.contains("scrambled"), "{err}");
+    }
+
+    // The hint is the whole value of the failure path: it must name the item to
+    // remove, and never a secret.
+    #[tokio::test]
+    async fn manual_delete_hint_names_the_item_without_a_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = crate::services::claude_slot::Slot::file_backed(&tmp.path().join("slot"));
+        slot.modify("key-1", |blob, _| {
+            blob.insert(
+                crate::services::claude_login::OAUTH_FIELD.to_string(),
+                serde_json::json!({"accessToken": "super-secret-token"}),
+            );
+            true
+        })
+        .await
+        .unwrap();
+
+        let hint = slot.manual_delete_hint();
+        assert!(
+            hint.contains(&slot.dir().display().to_string()),
+            "the hint must name what to remove: {hint}"
+        );
+        assert!(
+            !hint.contains("super-secret-token"),
+            "the hint leaked credential material: {hint}"
+        );
+    }
+
+    #[test]
+    fn bare_keys_add_claude_still_selects_the_setup_token_flow() {
+        // D3: the subscription login is reachable from the picker and via
+        // --login, but `keys add claude` keeps preselecting the simpler path,
+        // so the "use a setup-token Claude key" advice elsewhere stays true.
+        // Asserting the resolved picker entry, not just the selector tag —
+        // otherwise swapping ClaudeOAuth for ClaudeLogin would pass.
+        assert_eq!(
+            preselected_provider_choice("claude"),
+            Some(ProviderChoice::ClaudeOAuth)
+        );
+        assert_eq!(
+            preselected_provider_choice("CLAUDE"),
+            Some(ProviderChoice::ClaudeOAuth)
+        );
+        assert_eq!(
+            preselected_provider_choice("codex"),
+            Some(ProviderChoice::CodexOAuth)
+        );
+        assert_eq!(
+            preselected_provider_choice("kimi-code"),
+            Some(ProviderChoice::KimiOAuth)
+        );
+        assert_eq!(preselected_provider_choice("work-max"), None);
     }
 
     #[tokio::test]
@@ -4233,6 +4789,7 @@ mod tests {
                 name: Some("minimax".to_string()),
                 base_url: Some("https://api.minimax.io/anthropic".to_string()),
                 key: Some("sk-minimax-test".to_string()),
+                login: false,
                 all: false,
                 ping: false,
                 json: false,
@@ -4272,6 +4829,7 @@ mod tests {
                 name: None,
                 base_url: None,
                 key: Some("key_cursor_test".to_string()),
+                login: false,
                 all: false,
                 ping: false,
                 json: false,
@@ -4323,6 +4881,7 @@ mod tests {
                 name: Some("manual-cursor".to_string()),
                 base_url: Some("cursor".to_string()),
                 key: Some("sk-cursor-test".to_string()),
+                login: false,
                 all: false,
                 ping: false,
                 json: false,
@@ -4352,6 +4911,7 @@ mod tests {
                 name: Some("flag-name".to_string()),
                 base_url: Some("https://openrouter.ai/api/v1".to_string()),
                 key: Some("sk-or-v1-test".to_string()),
+                login: false,
                 all: false,
                 ping: false,
                 json: false,
@@ -4374,6 +4934,7 @@ mod tests {
             name: None,
             base_url: Some(base_url.to_string()),
             key: Some(key.to_string()),
+            login: false,
             all: false,
             ping: false,
             json: false,
@@ -4441,6 +5002,7 @@ mod tests {
                 name: None,
                 base_url: Some("ollama".to_string()),
                 key: None,
+                login: false,
                 all: false,
                 ping: false,
                 json: false,
@@ -4470,6 +5032,7 @@ mod tests {
                 name: None,
                 base_url: Some("copilot".to_string()),
                 key: None,
+                login: false,
                 all: false,
                 ping: false,
                 json: false,

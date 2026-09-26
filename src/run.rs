@@ -146,6 +146,12 @@ pub async fn run() -> ! {
     }
 
     fast_crypto_guard();
+    // A bad Claude upstream override is a user error, not a failure inside a
+    // request path: these requests carry full-scope subscription bearers.
+    if let Err(e) = services::claude_oauth::validate_upstream_override() {
+        eprintln!("{} {e}", style::red("Error:"));
+        process::exit(crate::errors::ExitCode::UserError.code());
+    }
     // Must run before any reqwest client is built or `spawn_blocking` is
     // launched — reqwest snapshots proxy env at construction, and env
     // mutation is only race-free while the current-thread runtime is idle.

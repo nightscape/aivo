@@ -69,7 +69,7 @@ impl ModelsCommand {
         };
 
         // Grok/Codex/Claude tokens can enumerate models; other OAuth can't.
-        if key.is_any_oauth() && !key.is_provider_oauth() && !key.is_claude_oauth() {
+        if key.is_any_oauth() && !key.is_provider_oauth() && !key.is_claude_subscription() {
             eprintln!(
                 "{} Key '{}' is an OAuth credential — it doesn't have a model listing API.",
                 style::red("Error:"),

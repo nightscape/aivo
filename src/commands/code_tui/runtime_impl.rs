@@ -1403,7 +1403,7 @@ impl CodeTuiApp {
         key: &ApiKey,
         session_store: &crate::services::session_store::SessionStore,
         model_upstreams: Vec<(String, ApiKey)>,
-    ) -> (crate::services::serve_router::ServeRouter, String) {
+    ) -> Result<(crate::services::serve_router::ServeRouter, String)> {
         use crate::services::serve_router::{
             ServeRouter, ServeRouterConfig, random_auth_token, resolve_grok_fallback,
         };
@@ -1419,7 +1419,7 @@ impl CodeTuiApp {
             300,
             Some(auth.clone()),
             std::collections::HashMap::new(),
-        )
+        )?
         .with_grok_fallback(grok_fallback);
         let mut router = ServeRouter::new(config, key.clone(), session_store.logs())
             .with_oauth_persist(session_store.clone())
@@ -1428,7 +1428,7 @@ impl CodeTuiApp {
         if !model_upstreams.is_empty() {
             router = router.with_model_upstreams(model_upstreams);
         }
-        (router, auth)
+        Ok((router, auth))
     }
 
     /// Start a loopback serve for the active key; the caller stores the handle
@@ -1438,7 +1438,7 @@ impl CodeTuiApp {
         model_upstreams: Vec<(String, ApiKey)>,
     ) -> Result<(ServeHandle, String, String)> {
         let (router, auth) =
-            Self::build_agent_serve_router(&self.key, &self.session_store, model_upstreams).await;
+            Self::build_agent_serve_router(&self.key, &self.session_store, model_upstreams).await?;
         let router = router.with_route_cache(self.agent_route_cache());
         let (handle, shutdown, port) = router.start_background_with_addr("127.0.0.1", 0).await?;
         Ok(((handle, shutdown), format!("http://127.0.0.1:{port}"), auth))

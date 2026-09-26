@@ -126,6 +126,30 @@ pub fn ollama_pids(base: &Path) -> PathBuf {
     base.join(RUN_DIR).join("ollama-pids")
 }
 
+// ── claude-slots/ ─────────────────────────────────────────────────────────
+// Top level, beside the other agent-owned override dirs (`codex-app-home`):
+// Claude Code derives its keychain service name from this path, so the path is
+// part of the credential's identity and must not move with a layout migration.
+
+pub fn claude_slots_dir(base: &Path) -> PathBuf {
+    base.join("claude-slots")
+}
+
+/// Panics on an id outside `[A-Za-z0-9_-]+`. Ids are generated from that
+/// alphabet, and the slot path is part of the credential's identity: mapping
+/// stray characters to `_` would let two ids share one slot, and with it one
+/// account's live token.
+pub fn claude_slot_dir(base: &Path, key_id: &str) -> PathBuf {
+    assert!(
+        !key_id.is_empty()
+            && key_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "key id {key_id:?} is not [A-Za-z0-9_-]+, so it cannot name a credential slot"
+    );
+    claude_slots_dir(base).join(format!("key-{key_id}"))
+}
+
 // ── migration ─────────────────────────────────────────────────────────────
 
 type PathBuilder = fn(&Path) -> PathBuf;
@@ -224,6 +248,30 @@ pub fn migrate_layout(base: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    // The slot path is part of the credential's identity, so two ids must never
+    // be able to share one slot.
+    #[test]
+    fn claude_slot_dir_uses_the_id_verbatim() {
+        let base = Path::new("/tmp/aivo-cfg");
+        assert!(
+            claude_slot_dir(base, "a1b").ends_with("claude-slots/key-a1b"),
+            "unexpected slot path"
+        );
+        assert_ne!(claude_slot_dir(base, "a-b"), claude_slot_dir(base, "a_b"));
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot name a credential slot")]
+    fn claude_slot_dir_rejects_an_id_outside_the_alphabet() {
+        let _ = claude_slot_dir(Path::new("/tmp/aivo-cfg"), "a/../b");
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot name a credential slot")]
+    fn claude_slot_dir_rejects_an_empty_id() {
+        let _ = claude_slot_dir(Path::new("/tmp/aivo-cfg"), "");
+    }
+
     use super::*;
     use tempfile::TempDir;
 

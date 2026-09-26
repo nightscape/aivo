@@ -121,7 +121,7 @@ impl ServeCommand {
         } else {
             None
         };
-        let config = ServeRouterConfig::from_key(&key, cors, timeout, auth_token, aliases)
+        let config = ServeRouterConfig::from_key(&key, cors, timeout, auth_token, aliases)?
             .with_grok_fallback(grok_fallback);
 
         // Capture display info before moving key into the router

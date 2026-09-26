@@ -1152,6 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn export_always_skips_login_sessions() {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
         use crate::services::claude_oauth::CLAUDE_OAUTH_SENTINEL;
         use crate::services::codex_oauth::CODEX_OAUTH_SENTINEL;
         use crate::services::cursor_acp::{CURSOR_ACP_SENTINEL, CURSOR_SHADOW_PREFIX};
@@ -1163,6 +1164,15 @@ mod tests {
 
         store
             .add_key_with_protocol("claude", CLAUDE_OAUTH_SENTINEL, None, "{\"token\":\"t\"}")
+            .await
+            .unwrap();
+        store
+            .add_key_with_protocol(
+                "sub-a",
+                CLAUDE_LOGIN_SENTINEL,
+                None,
+                "{\"oauth\":{\"accessToken\":\"at\"},\"accountUuid\":\"acct-1\",\"addedAt\":\"2026-01-01T00:00:00Z\"}",
+            )
             .await
             .unwrap();
         store
@@ -1198,7 +1208,7 @@ mod tests {
         let (exported, report) = store.export_keys(None).await.unwrap();
         assert_eq!(exported.len(), 1);
         assert_eq!(exported[0].name, "alpha");
-        assert_eq!(report.skipped_oauth, 6);
+        assert_eq!(report.skipped_oauth, 7);
 
         let (by_id, report) = store
             .export_keys(Some(&["claude".to_string()]))
@@ -1206,10 +1216,20 @@ mod tests {
             .unwrap();
         assert!(by_id.is_empty());
         assert_eq!(report.skipped_oauth, 1);
+
+        // A full Claude subscription login is the most sensitive of these: it
+        // carries a refresh token, so naming it explicitly must not export it.
+        let (by_name, report) = store
+            .export_keys(Some(&["sub-a".to_string()]))
+            .await
+            .unwrap();
+        assert!(by_name.is_empty());
+        assert_eq!(report.skipped_oauth, 1);
     }
 
     #[tokio::test]
     async fn import_drops_login_session_rows() {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
         use crate::services::claude_oauth::CLAUDE_OAUTH_SENTINEL;
         use crate::services::cursor_acp::{CURSOR_ACP_SENTINEL, CURSOR_SHADOW_PREFIX};
         use crate::services::grok_oauth::GROK_OAUTH_SENTINEL;
@@ -1239,6 +1259,15 @@ mod tests {
                 None,
                 format!("{CURSOR_SHADOW_PREFIX}testaccount1"),
             ),
+            // A hand-crafted export file could still carry one; a full Claude
+            // login must never be importable.
+            ApiKey::new_with_protocol(
+                "aa5".into(),
+                "sub-a".into(),
+                CLAUDE_LOGIN_SENTINEL.into(),
+                None,
+                "{\"oauth\":{\"accessToken\":\"at\"},\"accountUuid\":\"acct-1\",\"addedAt\":\"2026-01-01T00:00:00Z\"}".into(),
+            ),
             ApiKey::new_with_protocol(
                 "aa4".into(),
                 "alpha".into(),
@@ -1252,7 +1281,7 @@ mod tests {
             .import_keys(records, ImportPolicy::Skip)
             .await
             .unwrap();
-        assert_eq!(report.skipped_oauth, 3);
+        assert_eq!(report.skipped_oauth, 4);
         assert_eq!(report.imported.len(), 1);
 
         let keys = store.get_keys().await.unwrap();

@@ -420,7 +420,7 @@ async fn run_agent_captured(
             300,
             Some(auth.clone()),
             std::collections::HashMap::new(),
-        )
+        )?
         .with_grok_fallback(grok_fallback);
         let route_cache = Arc::new(crate::commands::code::agent_route_cache(key));
         let mut router = ServeRouter::new(config, key.clone(), session_store.logs())

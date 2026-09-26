@@ -783,18 +783,26 @@ pub(crate) async fn fetch_models_detailed_filtered(
     }
     // Native `/v1/models` accepts the OAuth bearer (no oauth beta needed) and
     // returns live token limits.
-    if key.is_claude_oauth() {
+    if key.is_claude_subscription() {
         let mut key = key.clone();
         SessionStore::decrypt_key_secret(&mut key)?;
-        let token =
-            crate::services::claude_oauth::ClaudeOAuthCredential::from_json(&key.key)?.token;
+        // For a login key the live token is in its credential slot, not the
+        // store — Claude Code refreshes it there. The slot lives under the
+        // store's own config dir, not the process-wide default.
+        // Same value the session store derives (`paths::config_dir()`); this
+        // function has no store handle.
+        let token = crate::services::claude_login::bearer_for_key(
+            &crate::services::paths::config_dir(),
+            &key,
+        )
+        .await?;
         let url = format!(
             "{}/v1/models?limit=1000",
             crate::services::claude_oauth::upstream_base_url().trim_end_matches('/')
         );
         let response = client
             .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
+            .header("Authorization", format!("Bearer {}", token.as_str()))
             .header("anthropic-version", "2023-06-01")
             .send_logged()
             .await?;

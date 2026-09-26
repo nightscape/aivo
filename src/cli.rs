@@ -432,6 +432,11 @@ pub struct KeysArgs {
     #[arg(long = "api-key", alias = "key", value_name = "API_KEY", value_parser = non_empty())]
     pub key: Option<String>,
 
+    /// `keys add claude`: sign in with a full subscription login instead of a
+    /// setup token, so Remote Control and MCP connector scopes work.
+    #[arg(long)]
+    pub login: bool,
+
     /// Ping all keys (for `keys ping`)
     #[arg(long)]
     pub all: bool,

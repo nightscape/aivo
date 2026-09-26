@@ -45,15 +45,22 @@ the user's state into it). CC has a narrower knob:
 // CC 2.1.283, minified
 function Bw(){ let n=process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
   if(n!==void 0) return (n||join(homedir(),".claude")).normalize("NFC"); return be(); }
-// keychain service: `Claude Code-credentials-${sha256(NFC(dir)).hex[0..8]}`
+function JL(n=""){ let e=process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR,
+  t = e!==void 0 ? !e : !process.env.CLAUDE_CONFIG_DIR,
+  r = e!==void 0 ? e.normalize("NFC") : be(),
+  o = t ? "" : `-${sha256(r).hex.substring(0,8)}`;
+  return `Claude Code${OAUTH_FILE_SUFFIX}${n}${o}`; }        // n = "-credentials"
 ```
 
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` moves **only the credential store**. Everything that belongs to
-credentials derives from `Bw()`:
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` moves **only the credential store**. The file path derives from
+`Bw()`; the keychain service derives from `JL()`, which hashes the **raw env value** NFC-normalized,
+not `Bw()`'s return — so the string aivo exports must be hashed exactly as exported, never
+canonicalized first. An env value of `""` is the one divergence: `Bw()` gives `~/.claude` while the
+service gets **no** hash suffix at all (the global entry). Everything credential-scoped:
 
 | Item | Location | Evidence |
 |---|---|---|
-| macOS keychain service | `Claude Code-credentials-<sha256(dir)[:8]>` | binary; hash matches live entries `3c85e2cb`, `10703dea` |
+| macOS keychain service | `Claude Code-credentials-<sha256(NFC(raw env value))[:8]>` | binary (`JL()`); hash matches live entries `3c85e2cb`, `10703dea` |
 | Linux/Windows credential file | `<dir>/.credentials.json` (CC checks its mtime) | binary (`ke()`, `eE()`) |
 | Refresh lock | `<dir>/.oauth_refresh.lock` (proper-lockfile: mkdir, stale 60 s, touch 5 s) + legacy `<dir>.lock` | binary (`INr`, `zun`) |
 
@@ -157,16 +164,25 @@ no controller. This already gives Remote Control under aivo (stage a).
 
 ### 3.6 Writing the store
 
-- **macOS:** exactly like CC: `security -i`, stdin `add-generic-password -U -a "$USER" -s <service> -X
-  <hex of the JSON>`. Same writer binary as CC → same item ACL → no keychain prompts for either side
-  (E1). `security -i` has a line-length limit: a longer line is split, and the tail is executed and
+- **macOS:** exactly like CC: `security -i`, stdin `add-generic-password -U -a "<account>" -s <service>
+  -X <hex of the JSON>`. Same writer binary as CC → same item ACL → no keychain prompts for either side
+  (E1). The **account** is not plain `$USER`: CC's `wk()` takes `process.env.USER ||
+  os.userInfo().username` and falls back to the literal `claude-code-user` when that value does not
+  match `/^[a-zA-Z0-9._-]+$/`. aivo replicates it, filter and fallback included — otherwise it writes
+  an item CC will not find.
+  `security -i` has a line-length limit: a longer line is split, and the tail is executed and
   echoed as an "unknown command" (seen in E1's first run, which printed the tail of an `mcpOAuth`
-  payload). CC checks the length and then falls back to argv. aivo must check the length too; above the
-  limit, it uses argv like CC, or Security.framework with `/usr/bin/security` in the item's
-  trusted-application list. aivo never forwards `security` output to the terminal.
+  payload). CC's cut-over is `Bi = 4032` characters of the **whole** command line; above it CC passes
+  the payload in argv. Since the payload is hex (2 chars per JSON byte), any slot holding `mcpOAuth`
+  takes the argv path, so that is the normal case, not the exception. aivo matches CC.
+  **Known risk, shared with CC:** argv exposes the hex payload to same-user `ps`. Accepted for now
+  because CC has the identical exposure; the later fix is Security.framework with `/usr/bin/security`
+  in the item's trusted-application list. aivo never forwards `security` output to the terminal.
 - **Linux/Windows:** `<slot>/.credentials.json`, write temp + rename, mode 0600.
 - **Lock:** hold `<slot>/.oauth_refresh.lock` with CC's protocol (mkdir; refresh mtime every ≤5 s;
   treat older than 60 s as stale) for read-back + write. Then CC cannot refresh in the middle of a swap.
+  The legacy `<slot>.lock` sibling needs no handling: CC's `UOo()` takes `.oauth_refresh.lock` first and
+  aborts when it is ELOCKED, so holding that one alone excludes CC.
 - CC's in-process credential cache is 30 s (`A5n=30000`), so a swap is effective within ~30 s.
 
 ## 4. Configuration
@@ -241,6 +257,7 @@ De-risk experiments before (a), each cheap:
 | Running CC re-reads the store (30 s cache) | Controller verifies after a swap that usage of the new member rises / logs a warning if the old one keeps rising. |
 | Lock protocol (`.oauth_refresh.lock`, proper-lockfile) | Unit tests pin our side; the CC binary strings can be checked per CC version in CI-less manual release checks. |
 | Usage endpoint + beta header | Non-200 → controller stops switching and logs; the session continues on the active member. |
+| A user `~/.claude/settings.json` `env` block setting `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` shadows the slot credential — that block outranks the process environment, and aivo can pin the values it sets but not an *absence*. | At launch, aivo reads `~/.claude/settings.json` (read-only, never modified — anti-goal) and prints a one-line warning naming the file and the vars. |
 
 ## 8. Decisions and open questions
 

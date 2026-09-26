@@ -270,6 +270,20 @@ impl ApiKey {
         self.base_url == crate::services::claude_oauth::CLAUDE_OAUTH_SENTINEL
     }
 
+    /// True when this entry stores a full Claude Code subscription login (the
+    /// `claudeAiOauth` object, acquired via `claude auth login`) whose live
+    /// token lives in an aivo-owned credential slot.
+    pub fn is_claude_login(&self) -> bool {
+        self.base_url == crate::services::claude_login::CLAUDE_LOGIN_SENTINEL
+    }
+
+    /// Either Claude-subscription kind: both launch `claude` natively against
+    /// Anthropic and both authenticate with an OAuth bearer, so the routing,
+    /// model-listing and launch-compatibility paths treat them alike.
+    pub fn is_claude_subscription(&self) -> bool {
+        self.is_claude_oauth() || self.is_claude_login()
+    }
+
     /// True when this entry stores a SuperGrok OAuth credential — a *provider*
     /// bearer usable by any coding agent, not a single-CLI credential.
     pub fn is_grok_oauth(&self) -> bool {
@@ -293,13 +307,13 @@ impl ApiKey {
     /// "OAuth entries lack a REST endpoint / hold a credential blob" semantics.
     pub fn is_any_oauth(&self) -> bool {
         self.is_codex_oauth()
-            || self.is_claude_oauth()
+            || self.is_claude_subscription()
             || self.is_grok_oauth()
             || self.is_kimi_oauth()
     }
 
     pub fn oauth_tool_hint(&self) -> &'static str {
-        if self.is_claude_oauth() {
+        if self.is_claude_subscription() {
             "aivo claude"
         } else if self.is_codex_oauth() {
             "aivo codex"
@@ -313,7 +327,7 @@ impl ApiKey {
     /// Short "why you can't use this key here" hint for pickers (e.g. ``needs
     /// `aivo claude` ``). Returns `None` for non-OAuth keys.
     pub fn oauth_run_requirement(&self) -> Option<&'static str> {
-        if self.is_claude_oauth() {
+        if self.is_claude_subscription() {
             Some("needs `aivo claude`")
         } else {
             // Grok/Codex are provider credentials usable by any agent; `aivo
@@ -326,7 +340,9 @@ impl ApiKey {
     /// "OAuth" for non-OAuth keys so callers can unconditionally use it in
     /// messages guarded by `is_any_oauth`.
     pub fn oauth_kind_label(&self) -> &'static str {
-        if self.is_claude_oauth() {
+        if self.is_claude_login() {
+            "Claude login"
+        } else if self.is_claude_oauth() {
             "Claude Code"
         } else if self.is_codex_oauth() {
             "Codex ChatGPT"
@@ -354,7 +370,9 @@ impl ApiKey {
     /// bundles, Copilot device tokens). Used by inspection UIs to avoid
     /// echoing live access/refresh tokens that have no copy-paste use.
     pub fn credential_label(&self) -> Option<&'static str> {
-        if self.is_claude_oauth() {
+        if self.is_claude_login() {
+            Some("<Claude login>")
+        } else if self.is_claude_oauth() {
             Some("<Claude OAuth>")
         } else if self.is_codex_oauth() {
             Some("<Codex OAuth>")

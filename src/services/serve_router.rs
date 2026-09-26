@@ -104,20 +104,31 @@ impl ServeRouterConfig {
     /// protocol/provider flags from its provider profile. The caller supplies
     /// the serving knobs (cors/timeout/auth/aliases). Shared by `aivo serve` and
     /// the plugin loopback endpoint.
+    /// Fails for a Claude-login key: its live token lives in a credential slot
+    /// this router cannot read, so `upstream_api_key` would carry aivo's stored
+    /// copy — stale, and outside the slot's authority. Fallible so no future
+    /// caller can wire one in by accident.
     pub(crate) fn from_key(
         key: &ApiKey,
         cors: bool,
         timeout: u64,
         auth_token: Option<String>,
         aliases: HashMap<String, String>,
-    ) -> Self {
+    ) -> Result<Self> {
         use crate::services::provider_profile::{
             provider_profile_for_key, resolve_provider_base_url,
         };
+        if key.is_claude_login() {
+            anyhow::bail!(
+                "the Claude login key '{}' can't be proxied — its token lives in a credential slot \
+                 that only `aivo claude` reads. Use a setup-token Claude key (`aivo keys add claude`).",
+                key.display_name()
+            );
+        }
         let profile = provider_profile_for_key(key);
         // The claude-oauth sentinel has no provider profile; force Anthropic.
         let is_claude_native_oauth = key.is_claude_oauth();
-        Self {
+        Ok(Self {
             upstream_base_url: resolve_provider_base_url(&key.base_url),
             upstream_api_key: key.key.as_str().to_string(),
             upstream_protocol: if is_claude_native_oauth {
@@ -137,7 +148,7 @@ impl ServeRouterConfig {
             timeout,
             auth_token,
             aliases,
-        }
+        })
     }
 
     /// Attaches the `XAI_API_KEY` 403 fallback. No-op for non-grok configs.
@@ -305,7 +316,7 @@ impl ServeRouter {
         Arc<tokio::sync::Notify>,
     )> {
         let listener = bind_serve_listener(host, port).await?;
-        Ok(self.spawn_on(listener))
+        self.spawn_on(listener)
     }
 
     /// Like `start_background`, but also returns the actually-bound port — for
@@ -322,7 +333,7 @@ impl ServeRouter {
     )> {
         let listener = bind_serve_listener(host, port).await?;
         let bound = listener.local_addr()?.port();
-        let (handle, shutdown) = self.spawn_on(listener);
+        let (handle, shutdown) = self.spawn_on(listener)?;
         Ok((handle, shutdown, bound))
     }
 
@@ -331,10 +342,10 @@ impl ServeRouter {
     fn spawn_on(
         self,
         listener: tokio::net::TcpListener,
-    ) -> (
+    ) -> Result<(
         tokio::task::JoinHandle<Result<()>>,
         Arc<tokio::sync::Notify>,
-    ) {
+    )> {
         let copilot_tokens = if self.config.is_copilot {
             Some(Arc::new(CopilotTokenManager::new(
                 self.config.upstream_api_key.clone(),
@@ -417,10 +428,10 @@ impl ServeRouter {
             .model_upstreams
             .into_iter()
             .map(|(model, key)| {
-                let entry = build_upstream_entry(key, timeout, self.oauth_persist_store.as_ref());
-                (strip_context_suffix(&model).to_string(), Arc::new(entry))
+                let entry = build_upstream_entry(key, timeout, self.oauth_persist_store.as_ref())?;
+                Ok((strip_context_suffix(&model).to_string(), Arc::new(entry)))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         let shutdown = Arc::new(tokio::sync::Notify::new());
 
@@ -444,7 +455,7 @@ impl ServeRouter {
             quiet: self.quiet,
         });
 
-        (tokio::spawn(run_accept_loop(listener, state)), shutdown)
+        Ok((tokio::spawn(run_accept_loop(listener, state)), shutdown))
     }
 }
 
@@ -1345,8 +1356,8 @@ fn build_upstream_entry(
     key: ApiKey,
     timeout: u64,
     oauth_persist: Option<&SessionStore>,
-) -> FailoverEntry {
-    let config = ServeRouterConfig::from_key(&key, false, timeout, None, HashMap::new());
+) -> Result<FailoverEntry> {
+    let config = ServeRouterConfig::from_key(&key, false, timeout, None, HashMap::new())?;
     let copilot_tokens = if config.is_copilot {
         Some(Arc::new(CopilotTokenManager::new(
             config.upstream_api_key.clone(),
@@ -1362,7 +1373,7 @@ fn build_upstream_entry(
         config.upstream_protocol,
         std::collections::BTreeMap::new(),
     ));
-    FailoverEntry {
+    Ok(FailoverEntry {
         config: Arc::new(config),
         key,
         copilot_tokens,
@@ -1370,7 +1381,7 @@ fn build_upstream_entry(
         kimi_tokens,
         codex_tokens,
         route_cache,
-    }
+    })
 }
 
 /// The per-model upstream for a request's (suffix-stripped) model, if any;
@@ -1729,7 +1740,7 @@ pub async fn start_provider_oauth_loopback_router(
     } else {
         None
     };
-    let config = ServeRouterConfig::from_key(&key, false, 300, auth_token, HashMap::new())
+    let config = ServeRouterConfig::from_key(&key, false, 300, auth_token, HashMap::new())?
         .with_grok_fallback(fallback);
     let (handle, _shutdown, port) = ServeRouter::new(config, key, session_store.logs())
         .with_oauth_persist(session_store.clone())
@@ -1769,6 +1780,16 @@ pub async fn start_tier_loopback_router(
                 anyhow::anyhow!("per-tier routing: key '{key_id}' for model '{model}' not found")
             })?;
         SessionStore::decrypt_key_secret(&mut key)?;
+        // A login key's live token is in its credential slot, which this router
+        // cannot read, so it would proxy a stale bearer. Stage (a) has no
+        // aivo-side refresh; `run.rs` rejects the main key, this covers a tier.
+        if key.is_claude_login() {
+            anyhow::bail!(
+                "per-tier routing isn't supported with the Claude login key '{}' — the local router \
+                 can't read its credential slot. Use a setup-token Claude key (`aivo keys add claude`).",
+                key.display_name()
+            );
+        }
         // Fail at launch, not with per-request 500s later.
         if key.is_claude_oauth() {
             crate::services::claude_oauth::ClaudeOAuthCredential::from_json(key.key.as_str())
@@ -1787,7 +1808,7 @@ pub async fn start_tier_loopback_router(
     } else {
         None
     };
-    let config = ServeRouterConfig::from_key(&main_key, false, 300, auth_token, HashMap::new())
+    let config = ServeRouterConfig::from_key(&main_key, false, 300, auth_token, HashMap::new())?
         .with_grok_fallback(fallback);
     let (handle, _shutdown, port) = ServeRouter::new(config, main_key, session_store.logs())
         .with_oauth_persist(session_store.clone())
@@ -2146,6 +2167,27 @@ mod tests {
     }
 
     #[test]
+    fn from_key_refuses_a_claude_login_key() {
+        use crate::services::claude_login::CLAUDE_LOGIN_SENTINEL;
+        let key = ApiKey::new_with_protocol(
+            "id".to_string(),
+            "sub-a".to_string(),
+            CLAUDE_LOGIN_SENTINEL.to_string(),
+            None,
+            r#"{"oauth":{"accessToken":"at"},"accountUuid":"acct-1","addedAt":"2026-01-01T00:00:00Z"}"#
+                .to_string(),
+        );
+        // Its live token is in a credential slot this router cannot read, so
+        // proxying it would send aivo's stale copy as the bearer.
+        let err = ServeRouterConfig::from_key(&key, false, 300, None, HashMap::new())
+            .map(|_| String::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credential slot"), "{err}");
+        assert!(err.contains("sub-a"), "{err}");
+    }
+
+    #[test]
     fn from_key_maps_claude_oauth_sentinel_to_native_passthrough() {
         use crate::services::claude_oauth::CLAUDE_OAUTH_SENTINEL;
         let key = ApiKey::new_with_protocol(
@@ -2155,9 +2197,14 @@ mod tests {
             None,
             r#"{"token":"sk-ant-oat01-TEST","created_at":"2026-01-01T00:00:00Z"}"#.to_string(),
         );
-        let config = ServeRouterConfig::from_key(&key, false, 300, None, HashMap::new());
+        let config = ServeRouterConfig::from_key(&key, false, 300, None, HashMap::new()).unwrap();
         assert!(config.is_claude_native_oauth);
-        assert_eq!(config.upstream_base_url, "https://api.anthropic.com");
+        // Compared against the resolver, not a literal: another test in this
+        // process may hold an upstream override.
+        assert_eq!(
+            config.upstream_base_url,
+            crate::services::claude_oauth::upstream_base_url()
+        );
         assert_eq!(config.upstream_protocol, ProviderProtocol::Anthropic);
         assert!(config.upstream_api_key.contains("sk-ant-oat01-TEST"));
     }
@@ -2216,7 +2263,7 @@ mod tests {
             None,
             "sk-tier".to_string(),
         );
-        let entry = Arc::new(build_upstream_entry(tier_key, 300, None));
+        let entry = Arc::new(build_upstream_entry(tier_key, 300, None).unwrap());
         let mut map = HashMap::new();
         map.insert("glm-4.6".to_string(), entry);
         state.model_upstreams = Arc::new(map);

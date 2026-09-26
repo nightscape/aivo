@@ -87,6 +87,14 @@ impl RunCommand {
             ("opus", "opus family model", flags.opus),
         ];
 
+        // Before the loop, because the loop can open model pickers: a user must
+        // not answer prompts for a launch that is going to be refused.
+        if slots.iter().any(|(_, _, value)| value.is_some())
+            && let Some(reason) = tier_routing_rejection(key)
+        {
+            anyhow::bail!(reason);
+        }
+
         let aliases = self.session_store.get_aliases().await.unwrap_or_default();
         let all_keys = self.session_store.get_keys().await.unwrap_or_default();
 
@@ -151,7 +159,7 @@ impl RunCommand {
                 ModelOutcome::Model(m) => m,
             };
             // Canonicalize so the slot env and the router's dispatch key match.
-            if tier_key.is_claude_oauth() {
+            if tier_key.is_claude_subscription() {
                 model = crate::services::model_names::anthropic_native_model_name(&model);
             }
             resolved[idx] = Some(model.clone());
@@ -1609,9 +1617,50 @@ async fn resolve_max_context(
     }
 }
 
+/// Why `key` cannot be the main key of a per-tier launch, if it cannot.
+///
+/// Routing points Claude Code at the loopback router, and Claude Code turns off
+/// Remote Control for a non-Anthropic host — the capability a login key exists
+/// for. The injector's login branch asserts this was caught here.
+fn tier_routing_rejection(key: &ApiKey) -> Option<String> {
+    if key.is_claude_login() {
+        return Some(format!(
+            "per-tier model routing isn't supported with the Claude login key '{}' — the local \
+             router replaces ANTHROPIC_BASE_URL, which turns off Remote Control. Use a setup-token \
+             Claude key (`aivo keys add claude`) for tier routing.",
+            key.display_name()
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_routing_is_refused_for_a_claude_login_key() {
+        let login = ApiKey::new_with_protocol(
+            "id".into(),
+            "sub-a".into(),
+            crate::services::claude_login::CLAUDE_LOGIN_SENTINEL.into(),
+            None,
+            "{}".into(),
+        );
+        let reason = tier_routing_rejection(&login).expect("login key must be refused");
+        assert!(reason.contains("Remote Control"), "{reason}");
+        assert!(reason.contains("sub-a"), "{reason}");
+
+        // A setup-token Claude key still routes: it has no slot to lose.
+        let setup_token = ApiKey::new_with_protocol(
+            "id2".into(),
+            "work".into(),
+            crate::services::claude_oauth::CLAUDE_OAUTH_SENTINEL.into(),
+            None,
+            "{}".into(),
+        );
+        assert!(tier_routing_rejection(&setup_token).is_none());
+    }
 
     #[test]
     fn highlight_slot_label_colors_keyword_and_rebolds_rest() {

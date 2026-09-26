@@ -18,8 +18,8 @@ use crate::services::launch_args::{
     inject_opencode_standalone, merge_preview_env, preview_args, rewrite_codex_preview_env,
 };
 use crate::services::launch_runtime::{
-    cleanup_runtime_artifacts, finalize_codex_oauth, persist_runtime_discoveries,
-    prepare_runtime_env, process_pi_sessions, record_launch_state,
+    cleanup_runtime_artifacts, finalize_claude_login, finalize_codex_oauth,
+    persist_runtime_discoveries, prepare_runtime_env, process_pi_sessions, record_launch_state,
 };
 use crate::services::log_store::{LogEvent, new_log_id};
 use crate::services::model_names::pick_catalog_default;
@@ -152,7 +152,7 @@ impl AIToolType {
     /// used to launch this tool (e.g. a Codex OAuth key for `aivo run claude`),
     /// or `None` when the key is compatible.
     pub fn oauth_incompat_reason(&self, key: &ApiKey) -> Option<&'static str> {
-        let matches_tool = (*self == AIToolType::Claude && key.is_claude_oauth())
+        let matches_tool = (*self == AIToolType::Claude && key.is_claude_subscription())
             || (self.is_codex_family() && key.is_codex_oauth());
         if matches_tool {
             None
@@ -744,6 +744,7 @@ impl AILauncher {
         .await;
 
         finalize_codex_oauth(&self.session_store, runtime.codex_oauth_sync).await;
+        finalize_claude_login(&self.session_store, runtime.claude_login_sync).await;
 
         // The codex model catalog tempfile is referenced by the GUI's wrapper
         // for the duration of the Codex.app session. If we cleaned it up here

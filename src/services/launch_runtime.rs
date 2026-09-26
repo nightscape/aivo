@@ -12,6 +12,7 @@ use crate::services::provider_protocol::ProviderProtocol;
 use crate::services::route_cache::{PersistedRoute, RouteCache};
 use crate::services::session_store::{ApiKey, SessionStore};
 use crate::services::symlink_util::{symlink_dir, symlink_file};
+use zeroize::Zeroizing;
 
 /// Holds the shadow `CODEX_HOME` dir + metadata needed to sync refreshed
 /// tokens back into aivo's store after codex exits.
@@ -19,6 +20,18 @@ pub(crate) struct CodexOAuthSync {
     pub(crate) key_id: String,
     pub(crate) shadow: CodexHomeShadow,
     pub(crate) original: CodexOAuthCredential,
+}
+
+/// The Claude-login slot a launch is using, plus what it held going in, so the
+/// post-exit read-back can tell a Claude-Code refresh from no change.
+pub(crate) struct ClaudeLoginSync {
+    pub(crate) key_id: String,
+    pub(crate) key_name: String,
+    pub(crate) slot: crate::services::claude_slot::Slot,
+    pub(crate) original: crate::services::claude_login::ClaudeLoginCredential,
+    /// Resolved once at launch. Carried here so the post-exit identity check
+    /// needs no process-wide state, which tests would otherwise have to mutate.
+    pub(crate) upstream: String,
 }
 
 pub(crate) struct LaunchRuntimeState {
@@ -39,6 +52,7 @@ pub(crate) struct LaunchRuntimeState {
     pub(crate) learned_requires_reasoning: Option<Arc<AtomicBool>>,
     pub(crate) pi_agent_dir: Option<String>,
     pub(crate) codex_oauth_sync: Option<CodexOAuthSync>,
+    pub(crate) claude_login_sync: Option<ClaudeLoginSync>,
     /// Must outlive the gemini child; Drop syncs user-scope edits then deletes the temp dir.
     #[allow(dead_code)]
     pub(crate) gemini_settings_override: Option<GeminiSettingsOverride>,
@@ -267,6 +281,14 @@ pub(crate) async fn prepare_runtime_env(
         prepare_codex_app_home_without_auth(&mut env, session_store).await?;
     }
 
+    let claude_login_sync = if tool == AIToolType::Claude
+        && env.contains_key(crate::services::environment_injector::AIVO_CLAUDE_LOGIN_CREDS)
+    {
+        Some(prepare_claude_login_slot(&mut env, session_store).await?)
+    } else {
+        None
+    };
+
     let gemini_settings_override =
         if tool == AIToolType::Gemini && env.contains_key("AIVO_GEMINI_FORCE_API_KEY_AUTH") {
             Some(prepare_gemini_api_key_settings_override(&mut env).await?)
@@ -308,6 +330,7 @@ pub(crate) async fn prepare_runtime_env(
         learned_requires_reasoning,
         pi_agent_dir,
         codex_oauth_sync,
+        claude_login_sync,
         gemini_settings_override,
         run_tally,
     })
@@ -360,7 +383,7 @@ async fn start_grok_serve_router(
         None
     };
     let config =
-        ServeRouterConfig::from_key(&key, false, 300, loopback_auth_token(env), HashMap::new())
+        ServeRouterConfig::from_key(&key, false, 300, loopback_auth_token(env), HashMap::new())?
             .with_grok_fallback(fallback);
     let (handle, _shutdown, port) = ServeRouter::new(config, key, session_store.logs())
         .with_oauth_persist(session_store.clone())
@@ -473,6 +496,214 @@ async fn adopt_persistent_codex_app_tokens(
     let original = creds.clone();
     persist_refreshed_if_needed(session_store, key_id, &original, &updated).await;
     *creds = updated;
+}
+
+/// Takes the credential and key id out of the env map. Removing them here is
+/// what keeps the secret out of the child's environment.
+fn take_claude_login_carriers(
+    env: &mut HashMap<String, String>,
+) -> Result<(crate::services::claude_login::ClaudeLoginCredential, String)> {
+    use crate::services::claude_login::ClaudeLoginCredential;
+    use crate::services::environment_injector::{
+        AIVO_CLAUDE_LOGIN_CREDS, AIVO_CLAUDE_LOGIN_KEY_ID,
+    };
+
+    let raw = Zeroizing::new(
+        env.remove(AIVO_CLAUDE_LOGIN_CREDS)
+            .ok_or_else(|| anyhow::anyhow!("missing {AIVO_CLAUDE_LOGIN_CREDS}"))?,
+    );
+    let key_id = env
+        .remove(AIVO_CLAUDE_LOGIN_KEY_ID)
+        .ok_or_else(|| anyhow::anyhow!("missing {AIVO_CLAUDE_LOGIN_KEY_ID}"))?;
+    let creds = ClaudeLoginCredential::from_json(&raw).map_err(|e| {
+        e.context("Claude login credential is unreadable — re-run `aivo keys add claude --login`")
+    })?;
+    Ok((creds, key_id))
+}
+
+/// Consumes the Claude-login carriers, puts the key's `claudeAiOauth` into the
+/// key's persistent credential slot, and points Claude Code at that slot.
+///
+/// The slot is the authority for the live token while it holds this key: Claude
+/// Code refreshes in place, so a slot already marked for this key is left alone
+/// rather than rewound to aivo's stored copy. Only `claudeAiOauth` is touched —
+/// `mcpOAuth`, `pluginSecrets` and the rest of Claude Code's store survive.
+async fn prepare_claude_login_slot(
+    env: &mut HashMap<String, String>,
+    session_store: &SessionStore,
+) -> Result<ClaudeLoginSync> {
+    use crate::services::claude_login::OAUTH_FIELD;
+
+    let (creds, key_id) = take_claude_login_carriers(env)?;
+    crate::services::claude_login::warn_if_settings_shadow_the_slot().await;
+    let key_name = session_store
+        .get_key_by_id(&key_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|k| k.display_name().to_string())
+        .unwrap_or_else(|| key_id.clone());
+
+    let slot = crate::services::claude_slot::Slot::for_key(session_store.config_dir(), &key_id)?;
+    let oauth = creds.oauth.clone();
+    slot.modify(&key_id, |blob, marker| {
+        let slot_holds_this_key = marker.is_some_and(|m| m.key_id == key_id);
+        if slot_holds_this_key && blob.contains_key(OAUTH_FIELD) {
+            return false;
+        }
+        blob.insert(OAUTH_FIELD.to_string(), serde_json::Value::Object(oauth));
+        true
+    })
+    .await?;
+
+    env.insert(
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+        slot.env_value()?,
+    );
+
+    Ok(ClaudeLoginSync {
+        key_id,
+        key_name,
+        slot,
+        original: creds,
+        upstream: crate::services::claude_oauth::upstream_base_url(),
+    })
+}
+
+/// Reads the credential slot back after Claude Code exits and persists a
+/// refreshed `claudeAiOauth` into aivo's store.
+///
+/// A failure here does not change the child's exit code, but it is not silent:
+/// the next launch would start from a stale token, so the user is told.
+pub(crate) async fn finalize_claude_login(
+    session_store: &SessionStore,
+    sync: Option<ClaudeLoginSync>,
+) {
+    let Some(sync) = sync else {
+        return;
+    };
+    // "Not saved" is the honest wording only while the slot still holds this
+    // key's account; the foreign-account path below says something different.
+    let warn = |reason: &str| {
+        eprintln!(
+            "{} Claude login key '{}': {reason}. The refreshed token was not saved; \
+             the next launch starts from the stored one.",
+            crate::style::yellow("aivo:"),
+            sync.key_name,
+        );
+    };
+
+    let oauth = match crate::services::claude_login::read_slot_oauth(&sync.slot).await {
+        Ok(Some(oauth)) => oauth,
+        Ok(None) => {
+            warn("its credential slot no longer holds a credential");
+            return;
+        }
+        Err(e) => {
+            warn(&format!("could not read its credential slot ({e})"));
+            return;
+        }
+    };
+    if oauth == sync.original.oauth {
+        return;
+    }
+
+    let mut updated = sync.original.clone();
+    updated.oauth = oauth;
+
+    // The token in the slot is only this key's if it still authenticates as this
+    // key's account: a user who ran `claude /login` inside the session can have
+    // swapped the account underneath us, and adopting that would silently
+    // repoint the key at someone else's subscription. Not persisting loses
+    // nothing — the slot keeps the live token and stays authoritative.
+    let access = match updated.access_token() {
+        Ok(access) => access,
+        Err(e) => {
+            warn(&format!(
+                "the refreshed credential has no access token ({e})"
+            ));
+            return;
+        }
+    };
+    match crate::services::claude_login::fetch_profile(&sync.upstream, access.as_str()).await {
+        Ok(profile) => {
+            if !updated.matches_profile(&profile) {
+                // Leaving it would be worse than not persisting: the slot is the
+                // authority for whatever it holds, so the next launch and every
+                // bearer read would run this key on the other account.
+                restore_stored_credential(&sync).await;
+                return;
+            }
+        }
+        Err(e) => {
+            // The account is unconfirmed, not known to be foreign — a network
+            // failure must not throw away a token Claude Code just refreshed.
+            warn(&format!(
+                "could not confirm the account it belongs to ({e})"
+            ));
+            return;
+        }
+    }
+
+    let json = match updated.to_json() {
+        Ok(json) => json,
+        Err(e) => {
+            warn(&format!(
+                "could not serialize the refreshed credential ({e})"
+            ));
+            return;
+        }
+    };
+    // Re-read the entry so a name change made mid-session isn't clobbered.
+    let existing = match session_store.get_key_by_id(&sync.key_id).await {
+        Ok(Some(existing)) => existing,
+        _ => {
+            warn("the key is gone from the store");
+            return;
+        }
+    };
+    if let Err(e) = session_store
+        .update_key(
+            &sync.key_id,
+            &existing.name,
+            &existing.base_url,
+            existing.claude_protocol,
+            json.as_str(),
+        )
+        .await
+    {
+        warn(&format!("could not write it to the key store ({e})"));
+    }
+}
+
+/// Puts the key's own `claudeAiOauth` back into its slot, discarding a
+/// credential that turned out to belong to a different Anthropic account.
+/// Other top-level fields (`mcpOAuth`, `pluginSecrets`, …) are preserved.
+async fn restore_stored_credential(sync: &ClaudeLoginSync) {
+    use crate::services::claude_login::OAUTH_FIELD;
+
+    let stored = sync.original.oauth.clone();
+    let outcome = sync
+        .slot
+        .modify(&sync.key_id, |blob, _| {
+            blob.insert(OAUTH_FIELD.to_string(), serde_json::Value::Object(stored));
+            true
+        })
+        .await;
+    eprintln!(
+        "{} Claude login key '{}': its credential slot held a different Anthropic account, \
+         so that credential was discarded and the key's own one restored. Add the other \
+         account with `aivo keys add claude --login`.",
+        crate::style::yellow("aivo:"),
+        sync.key_name,
+    );
+    if let Err(e) = outcome {
+        eprintln!(
+            "  {} the slot could not be rewritten ({e}); remove it with: {}",
+            crate::style::dim("warning:"),
+            sync.slot.manual_delete_hint(),
+        );
+    }
 }
 
 /// Reads the shadow `auth.json` back after codex exits and, if any token
@@ -1891,6 +2122,400 @@ mod tests {
     use crate::services::provider_protocol::ProviderProtocol;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
+
+    const LOGIN_CREDS_JSON: &str = r#"{"oauth":{"accessToken":"at","refreshToken":"rt"},"accountUuid":"acct-1","organizationUuid":"org-1","addedAt":"2026-01-01T00:00:00Z"}"#;
+
+    // R4: the credential travels in the env map from the injector to here, so
+    // the child must not inherit either carrier.
+    #[test]
+    fn claude_login_carriers_leave_the_env_map() {
+        use crate::services::environment_injector::{
+            AIVO_CLAUDE_LOGIN_CREDS, AIVO_CLAUDE_LOGIN_KEY_ID,
+        };
+
+        let mut env = HashMap::new();
+        env.insert(
+            AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+            LOGIN_CREDS_JSON.to_string(),
+        );
+        env.insert(AIVO_CLAUDE_LOGIN_KEY_ID.to_string(), "key-1".to_string());
+        env.insert("ANTHROPIC_MODEL".to_string(), "claude-opus-4-6".to_string());
+
+        let (creds, key_id) = super::take_claude_login_carriers(&mut env).unwrap();
+        assert_eq!(key_id, "key-1");
+        assert_eq!(creds.account_uuid, "acct-1");
+        assert!(!env.contains_key(AIVO_CLAUDE_LOGIN_CREDS));
+        assert!(!env.contains_key(AIVO_CLAUDE_LOGIN_KEY_ID));
+        assert!(env.contains_key("ANTHROPIC_MODEL"));
+        // Nothing left in the map mentions the token.
+        assert!(
+            !env.values().any(|v| v.contains("at") && v.contains("rt")),
+            "credential material still in the child env"
+        );
+    }
+
+    #[test]
+    fn claude_login_carriers_error_when_the_credential_is_unreadable() {
+        use crate::services::environment_injector::{
+            AIVO_CLAUDE_LOGIN_CREDS, AIVO_CLAUDE_LOGIN_KEY_ID,
+        };
+
+        let mut env = HashMap::new();
+        env.insert(AIVO_CLAUDE_LOGIN_CREDS.to_string(), "not json".to_string());
+        env.insert(AIVO_CLAUDE_LOGIN_KEY_ID.to_string(), "key-1".to_string());
+        let err = super::take_claude_login_carriers(&mut env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("keys add claude --login"), "{err}");
+    }
+
+    // The slot write itself goes through the platform backend, which on macOS is
+    // the real keychain — no test may touch that, so the end-to-end launch path
+    // is covered here on Linux/Windows and by the manual script on macOS.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn prepare_claude_login_slot_writes_the_slot_and_points_claude_at_it() {
+        use crate::services::claude_login::{CLAUDE_LOGIN_SENTINEL, OAUTH_FIELD};
+        use crate::services::claude_slot::Slot;
+        use crate::services::session_store::SessionStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_path(temp.path().join("config.json"));
+        let key_id = store
+            .add_key_with_protocol("sub-a", CLAUDE_LOGIN_SENTINEL, None, LOGIN_CREDS_JSON)
+            .await
+            .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+            LOGIN_CREDS_JSON.to_string(),
+        );
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_KEY_ID.to_string(),
+            key_id.clone(),
+        );
+
+        let sync = super::prepare_claude_login_slot(&mut env, &store)
+            .await
+            .unwrap();
+
+        let slot = Slot::for_key(store.config_dir(), &key_id).unwrap();
+        assert_eq!(
+            env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+                .map(String::as_str),
+            Some(slot.env_value().unwrap().as_str())
+        );
+        assert_eq!(sync.key_name, "sub-a");
+        let blob = slot.read().await.unwrap().unwrap();
+        assert_eq!(blob[OAUTH_FIELD]["accessToken"], "at");
+        assert_eq!(slot.read_marker().await.unwrap().key_id, key_id);
+    }
+
+    // A slot already marked for this key may hold a token Claude Code refreshed;
+    // rewinding it to aivo's stored copy would undo that refresh.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn prepare_claude_login_slot_keeps_a_token_claude_code_refreshed() {
+        use crate::services::claude_login::{CLAUDE_LOGIN_SENTINEL, OAUTH_FIELD};
+        use crate::services::claude_slot::Slot;
+        use crate::services::session_store::SessionStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_path(temp.path().join("config.json"));
+        let key_id = store
+            .add_key_with_protocol("sub-a", CLAUDE_LOGIN_SENTINEL, None, LOGIN_CREDS_JSON)
+            .await
+            .unwrap();
+        let slot = Slot::for_key(store.config_dir(), &key_id).unwrap();
+        slot.modify(&key_id, |blob, _| {
+            blob.insert(
+                OAUTH_FIELD.to_string(),
+                serde_json::json!({"accessToken": "refreshed-by-cc"}),
+            );
+            blob.insert("mcpOAuth".to_string(), serde_json::json!({"srv": "tok"}));
+            true
+        })
+        .await
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+            LOGIN_CREDS_JSON.to_string(),
+        );
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_KEY_ID.to_string(),
+            key_id.clone(),
+        );
+        super::prepare_claude_login_slot(&mut env, &store)
+            .await
+            .unwrap();
+
+        let blob = slot.read().await.unwrap().unwrap();
+        assert_eq!(blob[OAUTH_FIELD]["accessToken"], "refreshed-by-cc");
+        assert_eq!(blob["mcpOAuth"]["srv"], "tok");
+    }
+
+    /// A profile endpoint that answers with the given account, so the identity
+    /// check in `finalize_claude_login` can be steered.
+    #[cfg(not(target_os = "macos"))]
+    fn spawn_profile_endpoint(account_uuid: &'static str, org_uuid: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                // Drain the head: replying to an unread socket then closing it
+                // resets the client.
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = format!(
+                    r#"{{"account":{{"uuid":"{account_uuid}","email":"dev@example.com"}},"organization":{{"uuid":"{org_uuid}"}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    /// Runs a launch, lets "Claude Code" rotate the slot token, and finalizes
+    /// against a profile endpoint reporting `account_uuid`/`org_uuid`.
+    #[cfg(not(target_os = "macos"))]
+    async fn finalize_with_profile(
+        account_uuid: &'static str,
+        org_uuid: &'static str,
+    ) -> (crate::services::claude_login::ClaudeLoginCredential, String) {
+        let done = finalize_with_profile_parts(account_uuid, org_uuid).await;
+        (done.stored, done.key_id)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// Outcome of one launch + finalize. `_config` keeps the config dir — and
+    /// with it the credential slot — alive for the assertions.
+    #[cfg(not(target_os = "macos"))]
+    struct Finalized {
+        stored: crate::services::claude_login::ClaudeLoginCredential,
+        key_id: String,
+        store: crate::services::session_store::SessionStore,
+        slot: crate::services::claude_slot::Slot,
+        _config: tempfile::TempDir,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn finalize_with_profile_parts(
+        account_uuid: &'static str,
+        org_uuid: &'static str,
+    ) -> Finalized {
+        let port = spawn_profile_endpoint(account_uuid, org_uuid);
+        run_launch_and_finalize(&format!("http://127.0.0.1:{port}")).await
+    }
+
+    /// Launch, let "Claude Code" rotate the slot token, then finalize against
+    /// whatever upstream the caller has set.
+    #[cfg(not(target_os = "macos"))]
+    async fn run_launch_and_finalize(upstream: &str) -> Finalized {
+        use crate::services::claude_login::{
+            CLAUDE_LOGIN_SENTINEL, ClaudeLoginCredential, OAUTH_FIELD,
+        };
+        use crate::services::claude_slot::Slot;
+        use crate::services::session_store::SessionStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_path(temp.path().join("config.json"));
+        let key_id = store
+            .add_key_with_protocol("sub-a", CLAUDE_LOGIN_SENTINEL, None, LOGIN_CREDS_JSON)
+            .await
+            .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+            LOGIN_CREDS_JSON.to_string(),
+        );
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_KEY_ID.to_string(),
+            key_id.clone(),
+        );
+        let mut sync = super::prepare_claude_login_slot(&mut env, &store)
+            .await
+            .unwrap();
+        // Point the post-exit identity check at the stub. A plain field, so no
+        // test has to mutate the process environment.
+        sync.upstream = upstream.to_string();
+
+        let slot = Slot::for_key(store.config_dir(), &key_id).unwrap();
+        slot.modify(&key_id, |blob, _| {
+            blob.insert(
+                OAUTH_FIELD.to_string(),
+                serde_json::json!({"accessToken": "rotated", "refreshToken": "rt2"}),
+            );
+            // A field Claude Code owns, to prove a restore preserves it.
+            blob.insert("mcpOAuth".to_string(), serde_json::json!({"srv": "tok"}));
+            true
+        })
+        .await
+        .unwrap();
+
+        super::finalize_claude_login(&store, Some(sync)).await;
+
+        let mut stored = store.get_key_by_id(&key_id).await.unwrap().unwrap();
+        SessionStore::decrypt_key_secret(&mut stored).unwrap();
+        let slot = Slot::for_key(store.config_dir(), &key_id).unwrap();
+        Finalized {
+            stored: ClaudeLoginCredential::from_json(stored.key.as_str()).unwrap(),
+            key_id,
+            store,
+            slot,
+            _config: temp,
+        }
+    }
+
+    // M5: the rotated token is adopted only when it still authenticates as this
+    // key's account.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_adopts_a_rotation_that_is_still_the_same_account() {
+        let (cred, _) = finalize_with_profile("acct-1", "org-1").await;
+        assert_eq!(cred.oauth["accessToken"], "rotated");
+        assert_eq!(cred.account_uuid, "acct-1");
+    }
+
+    // A `/login` inside the session can swap the account under us; adopting that
+    // would silently repoint the key at another subscription.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_refuses_a_rotation_that_changed_account() {
+        let (cred, _) = finalize_with_profile("acct-someone-else", "org-9").await;
+        assert_eq!(
+            cred.oauth["accessToken"], "at",
+            "a foreign account's token must not reach the store"
+        );
+        assert_eq!(cred.account_uuid, "acct-1");
+    }
+
+    // The same person in a different organization is a different subscription.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_refuses_a_rotation_from_another_organization() {
+        let (cred, _) = finalize_with_profile("acct-1", "org-other").await;
+        assert_eq!(cred.oauth["accessToken"], "at");
+    }
+
+    // Refusing to persist is not enough: the slot is the authority for whatever
+    // it holds, so a discarded foreign credential left there would still be what
+    // the next launch and every bearer read use.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_puts_the_keys_own_credential_back_after_a_mismatch() {
+        use crate::services::claude_login::{OAUTH_FIELD, bearer_for_key};
+        use crate::services::session_store::SessionStore;
+
+        let done = finalize_with_profile_parts("acct-someone-else", "org-9").await;
+
+        // The foreign credential is gone from the slot, the key's own is back,
+        // and the fields Claude Code owns beside it survived.
+        let blob = done.slot.read().await.unwrap().unwrap();
+        assert_eq!(
+            blob[OAUTH_FIELD]["accessToken"], "at",
+            "the foreign credential is still in the slot"
+        );
+        assert_eq!(blob["mcpOAuth"]["srv"], "tok");
+
+        // And the bearer readers agree, which is the property that matters.
+        let mut key = done
+            .store
+            .get_key_by_id(&done.key_id)
+            .await
+            .unwrap()
+            .unwrap();
+        SessionStore::decrypt_key_secret(&mut key).unwrap();
+        let bearer = bearer_for_key(done.store.config_dir(), &key).await.unwrap();
+        assert_eq!(*bearer, "at");
+    }
+
+    // A failed profile fetch means "unconfirmed", not "foreign": a network blip
+    // must not throw away a token Claude Code just refreshed.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_keeps_the_slot_when_the_account_could_not_be_confirmed() {
+        use crate::services::claude_login::OAUTH_FIELD;
+
+        // Port 1 has nothing listening, so the fetch fails without a verdict.
+        let done = run_launch_and_finalize("http://127.0.0.1:1").await;
+        let blob = done.slot.read().await.unwrap().unwrap();
+        assert_eq!(
+            blob[OAUTH_FIELD]["accessToken"], "rotated",
+            "an unconfirmed rotation must stay in the slot"
+        );
+    }
+
+    // The point of the read-back: a token Claude Code refreshed reaches the store.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn finalize_claude_login_persists_a_refreshed_token() {
+        use crate::services::claude_login::{
+            CLAUDE_LOGIN_SENTINEL, ClaudeLoginCredential, OAUTH_FIELD,
+        };
+        use crate::services::claude_slot::Slot;
+        use crate::services::session_store::SessionStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_path(temp.path().join("config.json"));
+        let key_id = store
+            .add_key_with_protocol("sub-a", CLAUDE_LOGIN_SENTINEL, None, LOGIN_CREDS_JSON)
+            .await
+            .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+            LOGIN_CREDS_JSON.to_string(),
+        );
+        env.insert(
+            crate::services::environment_injector::AIVO_CLAUDE_LOGIN_KEY_ID.to_string(),
+            key_id.clone(),
+        );
+        let mut sync = super::prepare_claude_login_slot(&mut env, &store)
+            .await
+            .unwrap();
+        let port = spawn_profile_endpoint("acct-1", "org-1");
+        sync.upstream = format!("http://127.0.0.1:{port}");
+
+        // Stand in for Claude Code refreshing in place.
+        let slot = Slot::for_key(store.config_dir(), &key_id).unwrap();
+        slot.modify(&key_id, |blob, _| {
+            blob.insert(
+                OAUTH_FIELD.to_string(),
+                serde_json::json!({"accessToken": "rotated", "refreshToken": "rt2"}),
+            );
+            true
+        })
+        .await
+        .unwrap();
+
+        super::finalize_claude_login(&store, Some(sync)).await;
+
+        let mut stored = store.get_key_by_id(&key_id).await.unwrap().unwrap();
+        SessionStore::decrypt_key_secret(&mut stored).unwrap();
+        let cred = ClaudeLoginCredential::from_json(stored.key.as_str()).unwrap();
+        assert_eq!(cred.oauth["accessToken"], "rotated");
+        assert_eq!(cred.oauth["refreshToken"], "rt2");
+        // Identity survives the rotation.
+        assert_eq!(cred.account_uuid, "acct-1");
+    }
 
     #[test]
     fn is_oauth_invalid_grant_matches_4xx_refresh_failures() {
