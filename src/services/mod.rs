@@ -90,6 +90,7 @@ pub mod project_id;
 pub mod protocol_fallback;
 pub mod provider_profile;
 pub mod provider_protocol;
+pub mod rc_proxy;
 pub mod request_log;
 pub mod responses_chat_conversion;
 pub mod responses_to_chat_router;

@@ -534,6 +534,10 @@ async fn dispatch_code(
         .await
 }
 
+fn dashdash_count(args: &[String]) -> usize {
+    args.iter().filter(|a| *a == "--").count()
+}
+
 /// `aivo run <tool>`: recovers aivo flags clap swallowed into passthrough,
 /// resolves key/model/slots, then launches the tool (or the `start` picker).
 async fn dispatch_run(
@@ -547,6 +551,12 @@ async fn dispatch_run(
     // Re-extract aivo flags from passthrough args that clap's trailing_var_arg
     // may have swallowed (e.g. `aivo run claude --agent-name foo --model opus`
     // puts --model into args instead of parsing it as an aivo flag).
+    let (rc_proxy, passthrough_args) = crate::cli_args::take_proxy_flag(
+        run_args.tool.as_deref(),
+        &run_args.args,
+        // clap drops a `--` that precedes every positional, so a count mismatch shows it.
+        dashdash_count(&std::env::args().collect::<Vec<_>>()) > dashdash_count(&run_args.args),
+    );
     let mut extracted = extract_aivo_flags(
         run_args.model,
         ClaudeSlotFlags {
@@ -570,7 +580,7 @@ async fn dispatch_run(
             .or_else(|| run_args.two_m.then(|| "2m".to_string())),
         run_args.effort,
         run_args.review_model,
-        &run_args.args,
+        &passthrough_args,
     );
     // Pi defaults to the router; `--transparent` opts back into native.
     let is_pi = run_args.tool.as_deref().and_then(AIToolType::parse) == Some(AIToolType::Pi);
@@ -869,6 +879,7 @@ async fn dispatch_run(
                 max_context,
                 effort,
                 review_model,
+                rc_proxy,
             )
             .await
     }

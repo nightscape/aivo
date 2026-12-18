@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::constants::{KNOWN_TOOLS, RESERVED_ALIAS_NAMES};
+use crate::services::ai_launcher::AIToolType;
 use crate::services::environment_injector::ClaudeSlotFlags;
 use crate::services::huggingface::is_hf_or_local_gguf;
 use crate::services::session_store::BundleAlias;
@@ -305,6 +306,22 @@ pub(crate) struct ExtractedFlags {
     pub(crate) max_context: Option<String>,
     pub(crate) transform: bool,
     pub(crate) transparent: bool,
+}
+
+/// `--proxy` is aivo's only for `aivo claude`, and only before the first `--`; every other
+/// tool (Gemini CLI has its own `--proxy <url>`) and everything after `--` is the tool's.
+/// `after_dashdash`: clap already consumed a leading `--`, so all of `args` follows it.
+pub(crate) fn take_proxy_flag(
+    tool: Option<&str>,
+    args: &[String],
+    after_dashdash: bool,
+) -> (bool, Vec<String>) {
+    if after_dashdash || tool.and_then(AIToolType::parse) != Some(AIToolType::Claude) {
+        return (false, args.to_vec());
+    }
+    let (head, tail) = args.split_at(args.iter().position(|a| a == "--").unwrap_or(args.len()));
+    let rest = head.iter().filter(|a| *a != "--proxy").chain(tail);
+    (head.iter().any(|a| a == "--proxy"), rest.cloned().collect())
 }
 
 /// Strip a trailing `[<digits>m]` from the model name and lift it into
@@ -2346,5 +2363,65 @@ mod tests {
         // Anything that *could* be a user-defined bundle name triggers the lookup.
         assert!(needs_bundle_lookup(&args(&["aivo", "quick"])));
         assert!(needs_bundle_lookup(&args(&["aivo", "myproject"])));
+    }
+
+    #[test]
+    fn proxy_flag_is_taken_only_for_claude_and_only_before_the_first_dashdash() {
+        use crate::services::forward_proxy::tests::run;
+        use proptest::prelude::*;
+
+        let tool = prop_oneof![
+            Just(None),
+            prop::sample::select(vec![
+                "claude", "codex", "gemini", "opencode", "pi", "grok", "bogus",
+            ])
+            .prop_map(Some),
+        ];
+        let token = prop_oneof![
+            Just("--proxy"),
+            Just("--"),
+            Just("-p"),
+            Just("--model"),
+            Just("http://x:1"),
+            Just("prompt"),
+        ]
+        .prop_map(String::from);
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        run(
+            (tool, prop::collection::vec(token, 0..9), any::<bool>()),
+            vec![
+                (Some("gemini"), strings(&["--proxy", "http://x:1"]), false),
+                (Some("claude"), strings(&["--", "--proxy", "x"]), false),
+                (
+                    Some("claude"),
+                    strings(&["--proxy", "--", "--proxy"]),
+                    false,
+                ),
+                (Some("claude"), strings(&["--proxy", "x"]), true),
+                (Some("claude"), strings(&["--proxy", "--proxy"]), false),
+            ],
+            |(tool, args, after_dashdash)| {
+                let (taken, rest) = take_proxy_flag(tool, &args, after_dashdash);
+                if tool != Some("claude") || after_dashdash {
+                    prop_assert!(!taken);
+                    prop_assert_eq!(rest, args);
+                    return Ok(());
+                }
+                let without_proxy = |v: &[String]| -> Vec<String> {
+                    v.iter().filter(|a| *a != "--proxy").cloned().collect()
+                };
+                let from_dashdash = |v: &[String]| -> Vec<String> {
+                    v.iter()
+                        .position(|a| a == "--")
+                        .map_or(vec![], |i| v[i..].to_vec())
+                };
+                prop_assert_eq!(taken, args.len() > rest.len());
+                prop_assert_eq!(without_proxy(&rest), without_proxy(&args));
+                prop_assert_eq!(from_dashdash(&rest), from_dashdash(&args));
+                let head = &rest[..rest.len() - from_dashdash(&rest).len()];
+                prop_assert!(!head.iter().any(|a| a == "--proxy"));
+                Ok(())
+            },
+        );
     }
 }

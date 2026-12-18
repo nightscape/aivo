@@ -589,7 +589,7 @@ fn claude_pin_payload(
     Some(json!({ "env": pinned_env }).to_string())
 }
 
-fn user_passed_settings(args: &[String]) -> bool {
+pub(crate) fn user_passed_settings(args: &[String]) -> bool {
     args.iter()
         .any(|a| a == "--settings" || a.starts_with("--settings="))
 }

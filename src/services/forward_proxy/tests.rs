@@ -194,7 +194,7 @@ fn connect_host_strips_ipv6_brackets_only() {
     );
 }
 
-fn run<S: Strategy>(
+pub(crate) fn run<S: Strategy>(
     strategy: S,
     fixed: Vec<S::Value>,
     prop: impl Fn(S::Value) -> Result<(), TestCaseError>,
@@ -509,7 +509,7 @@ impl Rig {
             .await
             .unwrap();
             let client = reqwest::Client::builder()
-                .proxy(reqwest::Proxy::https(format!("http://127.0.0.1:{}", proxy.port())).unwrap())
+                .proxy(reqwest::Proxy::https(&*proxy.proxy_url()).unwrap())
                 .add_root_certificate(
                     reqwest::Certificate::from_pem(proxy.ca_cert_pem().as_bytes()).unwrap(),
                 )
@@ -706,7 +706,11 @@ fn raw_tls_get(rig: &Rig, target: &str) -> String {
             .await
             .unwrap();
         tcp.write_all(
-            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+            with_proxy_auth(
+                "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+                Some(&correct_auth(rig)),
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -784,7 +788,25 @@ fn rig_rejects_asterisk_form_without_reaching_an_upstream() {
     assert!(rig.inference.seen().is_empty() && rig.anthropic.seen().is_empty());
 }
 
+fn correct_auth(rig: &Rig) -> String {
+    basic_auth_header(&rig.proxy.password).to_string()
+}
+
+/// Adds a `Proxy-Authorization` header to a raw request, after its request line.
+fn with_proxy_auth(request: &str, auth: Option<&str>) -> String {
+    let (line, rest) = request.split_once("\r\n").unwrap();
+    match auth {
+        Some(v) => format!("{line}\r\nProxy-Authorization: {v}\r\n{rest}"),
+        None => request.to_owned(),
+    }
+}
+
 fn raw_exchange(rig: &Rig, request: &str) -> String {
+    raw_exchange_with(rig, request, Some(&correct_auth(rig)))
+}
+
+fn raw_exchange_with(rig: &Rig, request: &str, auth: Option<&str>) -> String {
+    let request = with_proxy_auth(request, auth);
     rig.rt.block_on(async {
         let mut s = TcpStream::connect(("127.0.0.1", rig.proxy.port()))
             .await
@@ -847,8 +869,11 @@ fn rig_tunnels_other_hosts_without_touching_the_bytes() {
             rig.rt.block_on(async {
                 let mut s = TcpStream::connect(("127.0.0.1", rig.proxy.port())).await.unwrap();
                 s.write_all(
-                    format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n")
-                        .as_bytes(),
+                    with_proxy_auth(
+                        &format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"),
+                        Some(&correct_auth(&rig)),
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
@@ -898,4 +923,112 @@ fn dropping_the_proxy_closes_the_listener() {
         }
         panic!("listener still accepting after drop");
     });
+}
+
+fn b64(s: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// Credential presentations, `None` meaning the header is absent.
+fn proxy_credentials(rig_password: String) -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(format!(
+            "Basic {}",
+            b64(&format!("aivo:{rig_password}"))
+        ))),
+        Just(Some(format!(
+            "Basic {}",
+            b64(&format!("aivo:{rig_password}x"))
+        ))),
+        Just(Some(format!(
+            "Basic {}",
+            b64(&format!("root:{rig_password}"))
+        ))),
+        Just(Some(format!(
+            "basic {}",
+            b64(&format!("aivo:{rig_password}"))
+        ))),
+        Just(Some(format!("Bearer {rig_password}"))),
+        "[ -~]{0,40}".prop_map(Some),
+    ]
+}
+
+fn proxy_request() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n"),
+        Just("CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n"),
+        Just(
+            "GET http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"
+        ),
+        Just("POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"),
+    ]
+}
+
+#[test]
+fn rig_answers_407_unless_the_credentials_match_exactly() {
+    let rig = Rig::new();
+    let right = correct_auth(&rig);
+    let strategy = (
+        proxy_credentials(rig.proxy.password.to_string()),
+        proxy_request(),
+    );
+    let check = |(auth, request): (Option<String>, &str)| -> Result<(), TestCaseError> {
+        let reply = raw_exchange_with(&rig, request, auth.as_deref());
+        if auth.as_deref() == Some(right.as_str()) {
+            prop_assert!(!reply.starts_with("HTTP/1.1 407"), "{reply}");
+        } else {
+            prop_assert!(
+                reply.starts_with("HTTP/1.1 407"),
+                "{auth:?} {request}: {reply}"
+            );
+            prop_assert!(
+                reply
+                    .to_ascii_lowercase()
+                    .contains("proxy-authenticate: basic realm=\"aivo\""),
+                "{reply}"
+            );
+        }
+        prop_assert!(rig.anthropic.seen().is_empty() && rig.inference.seen().is_empty());
+        Ok(())
+    };
+    for fixed in [
+        (None, proxy_request_examples()[0]),
+        (Some(right.clone()), proxy_request_examples()[2]),
+    ] {
+        check(fixed).unwrap();
+    }
+    TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&strategy, check)
+    .unwrap();
+}
+
+fn proxy_request_examples() -> [&'static str; 3] {
+    [
+        "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+        "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n",
+        "GET http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+    ]
+}
+
+#[test]
+fn ca_is_name_constrained_short_lived_and_accepted_by_a_verifying_client() {
+    let rig = Rig::new();
+    let pem = rig.proxy.ca_cert_pem();
+    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+    let der = ca_der(&rig);
+    let needle = INTERCEPT_HOST.as_bytes();
+    assert!(
+        der.windows(needle.len()).any(|w| w == needle),
+        "name constraint absent"
+    );
+    let resp = rig
+        .send("GET", "/v1/sessions/x", HeaderMap::new(), Vec::new())
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 }

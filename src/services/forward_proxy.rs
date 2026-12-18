@@ -13,21 +13,26 @@ use std::io;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body as _, Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{
+    AUTHORIZATION, CONNECTION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue,
+    PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
+};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -39,6 +44,10 @@ use crate::services::trace;
 
 pub const INTERCEPT_HOST: &str = "api.anthropic.com";
 pub const ANTHROPIC_ORIGIN: &str = "https://api.anthropic.com";
+pub const PROXY_USER: &str = "aivo";
+const PASSWORD_LEN: usize = 32;
+const CA_VALIDITY_BEFORE: time::Duration = time::Duration::hours(1);
+const CA_VALIDITY_AFTER: time::Duration = time::Duration::days(30);
 
 const X_API_KEY: &str = "x-api-key";
 const HOP_BY_HOP: [&str; 10] = [
@@ -164,6 +173,7 @@ pub struct ForwardProxyConfig {
 /// Dropping the proxy stops the listener and every connection it spawned.
 pub struct ForwardProxy {
     port: u16,
+    password: Zeroizing<String>,
     ca_cert_pem: String,
     _shutdown: watch::Sender<()>,
 }
@@ -175,6 +185,11 @@ impl ForwardProxy {
                 .context("inference token is not a valid header value")?;
         inference_bearer.set_sensitive(true);
         let (ca_cert_pem, tls) = issue_certs()?;
+        let password = Zeroizing::new(crate::services::rng::string_from(
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            PASSWORD_LEN,
+        ));
+        let expected_proxy_auth = basic_auth_header(&password);
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .context("bind forward proxy listener")?;
@@ -198,12 +213,14 @@ impl ForwardProxy {
                     .trim_end_matches('/')
                     .to_owned(),
                 tls: TlsAcceptor::from(Arc::new(tls)),
+                expected_proxy_auth,
             }),
             shutdown: shutdown_rx,
         };
         ctx.clone().spawn(accept_loop(ctx, listener));
         Ok(Self {
             port,
+            password,
             ca_cert_pem,
             _shutdown: shutdown,
         })
@@ -211,6 +228,14 @@ impl ForwardProxy {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Value for `HTTPS_PROXY`; the proxy answers 407 without these credentials.
+    pub fn proxy_url(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "http://{PROXY_USER}:{}@127.0.0.1:{}",
+            *self.password, self.port
+        ))
     }
 
     /// The per-launch CA certificate the client must trust. The CA key exists
@@ -226,6 +251,7 @@ struct Shared {
     inference_bearer: HeaderValue,
     anthropic_origin: String,
     tls: TlsAcceptor,
+    expected_proxy_auth: Zeroizing<String>,
 }
 
 #[derive(Clone)]
@@ -249,12 +275,31 @@ impl Ctx {
     }
 }
 
+fn basic_auth_header(password: &str) -> Zeroizing<String> {
+    let credentials = Zeroizing::new(format!("{PROXY_USER}:{password}"));
+    Zeroizing::new(format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+    ))
+}
+
+fn proxy_auth_matches(expected: &str, presented: Option<&HeaderValue>) -> bool {
+    presented.is_some_and(|v| bool::from(v.as_bytes().ct_eq(expected.as_bytes())))
+}
+
 fn issue_certs() -> Result<(String, ServerConfig)> {
     let ca_key = KeyPair::generate()?;
     let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
     ca_params.distinguished_name = common_name("aivo forward proxy CA");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.name_constraints = Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::DnsName(INTERCEPT_HOST.to_owned())],
+        excluded_subtrees: Vec::new(),
+    });
+    let now = time::OffsetDateTime::now_utc();
+    ca_params.not_before = now - CA_VALIDITY_BEFORE;
+    ca_params.not_after = now + CA_VALIDITY_AFTER;
     let ca = ca_params.self_signed(&ca_key)?;
 
     let leaf_key = KeyPair::generate()?;
@@ -262,6 +307,8 @@ fn issue_certs() -> Result<(String, ServerConfig)> {
     leaf_params.distinguished_name = common_name(INTERCEPT_HOST);
     leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.not_before = now - CA_VALIDITY_BEFORE;
+    leaf_params.not_after = now + CA_VALIDITY_AFTER;
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key)?;
 
     let mut tls =
@@ -320,6 +367,20 @@ async fn handle_proxy_request(
     ctx: Ctx,
     mut req: Request<Incoming>,
 ) -> Result<Response<Body>, std::convert::Infallible> {
+    if !proxy_auth_matches(
+        &ctx.shared.expected_proxy_auth,
+        req.headers().get(PROXY_AUTHORIZATION),
+    ) {
+        let mut resp = text(
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            "aivo forward proxy needs credentials",
+        );
+        resp.headers_mut().insert(
+            PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"aivo\""),
+        );
+        return Ok(resp);
+    }
     let host = req.uri().host().map(str::to_owned);
     Ok(match proxy_route(req.method(), host.as_deref()) {
         ProxyRoute::BadRequest => text(StatusCode::BAD_REQUEST, "CONNECT target needs host:port"),
@@ -419,6 +480,10 @@ async fn forward(
         Route::Anthropic => &shared.anthropic_origin,
     };
     let (parts, body) = req.into_parts();
+    trace::line(
+        "forward_proxy",
+        &format!("route={route:?} method={} path={path}", parts.method),
+    );
     let mut upstream = shared
         .client
         .request(parts.method, format!("{base}{path}"))
@@ -467,4 +532,4 @@ fn text(status: StatusCode, msg: &str) -> Response<Body> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

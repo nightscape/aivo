@@ -250,6 +250,8 @@ pub struct LaunchOptions {
     pub codex_effort: Option<String>,
     /// Codex-family only: per-slot model overrides injected as `--config` pairs.
     pub codex_slots: CodexSlotModels,
+    /// Claude only (`--proxy`): reach Anthropic through the Remote Control forward proxy.
+    pub rc_proxy: bool,
 }
 
 /// Tool configuration including command and environment variables
@@ -409,6 +411,21 @@ impl AILauncher {
             );
         }
         let mut runtime = prepare_runtime_env(options.tool, env, &self.session_store).await?;
+        // Before `build_runtime_args`: the settings pin must not re-assert the base URL and token.
+        let _rc_session = if options.rc_proxy {
+            assert_eq!(options.tool, AIToolType::Claude, "--proxy is Claude-only");
+            let session = crate::services::rc_proxy::RcSession::start(
+                &mut runtime.env,
+                &mut runtime.env_unset,
+                &mut resolved.tool_config.env_vars,
+                &options.args,
+                &crate::services::rc_proxy::Host::current()?,
+            )
+            .await?;
+            Some(session)
+        } else {
+            None
+        };
 
         let mut runtime_args = build_runtime_args(
             options.tool,
@@ -608,6 +625,16 @@ impl AILauncher {
             }
         }
 
+        if options.rc_proxy {
+            crate::services::rc_proxy::self_check(tool_command(
+                &resolved.tool_config.command,
+                &["auth".to_owned(), "status".to_owned(), "--json".to_owned()],
+                &runtime.env,
+                &runtime.env_unset,
+            ))
+            .await?;
+        }
+
         if options.tool == AIToolType::Opencode
             && opencode_needs_standalone(&resolved.tool_config.command).await
         {
@@ -657,12 +684,12 @@ impl AILauncher {
         // thousands of historical sessions still pays only ms.
         let probe = SessionProbe::snapshot(options.tool, cwd.as_deref()).await;
 
-        let child_result = self.spawn_child(
+        let child_result = self.spawn_child(tool_command(
             &resolved.tool_config.command,
             &runtime_args.args,
-            runtime.env,
+            &runtime.env,
             &runtime.env_unset,
-        );
+        ));
         let mut child = match child_result {
             Ok(child) => child,
             Err(err) => {
@@ -825,6 +852,18 @@ impl AILauncher {
                         .to_string(),
                 );
             }
+        }
+
+        if options.rc_proxy {
+            crate::services::rc_proxy::preview(
+                &mut env_vars,
+                &options.args,
+                &crate::services::rc_proxy::Host::current()?,
+            )?;
+            notes.push(
+                "--proxy: moves ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN into an in-process proxy and sets HTTPS_PROXY, NO_PROXY, NODE_EXTRA_CA_CERTS and CLAUDE_ENV_FILE for Claude Code"
+                    .to_string(),
+            );
         }
 
         Ok(PreparedLaunch {
@@ -1268,47 +1307,16 @@ impl AILauncher {
     }
 
     /// Spawns a child process with stdio inheritance and returns its exit code
-    fn spawn_child(
-        &self,
-        command: &str,
-        args: &[String],
-        env: HashMap<String, String>,
-        env_unset: &[String],
-    ) -> Result<tokio::process::Child> {
-        // On Termux, musl-static aivo bypasses the `termux-exec` LD_PRELOAD
-        // shebang shim — so npm-installed CLIs (`#!/usr/bin/env node` …)
-        // would fail `execve()` with ENOENT on `/usr/bin/env`. Rewrite the
-        // shebang ourselves before spawning.
-        let (effective_command, effective_args_owned) =
-            match crate::services::termux_exec::rewrite_shebang(command, args) {
-                Some((c, a)) => (c, Some(a)),
-                None => (command.to_string(), None),
-            };
-        let effective_args: &[String] = effective_args_owned.as_deref().unwrap_or(args);
-        let mut cmd = Command::new(&effective_command);
-        cmd.args(effective_args)
-            .envs(&env)
-            .stdin(Stdio::inherit())
+    fn spawn_child(&self, mut cmd: Command) -> Result<tokio::process::Child> {
+        cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        // Drop inherited env vars the injector explicitly marked for removal.
-        // Done after `.envs()` so a name appearing in both wins as removed —
-        // matters when a caller's env carries a placeholder of the same name.
-        for name in env_unset {
-            cmd.env_remove(name);
-        }
-        // If a tool was just installed and pulled a new dir into PATH via
-        // shell profile, propagate that PATH to the child. Done here rather
-        // than via global set_var so we never race with concurrent tasks.
-        apply_refreshed_path(&mut cmd);
-
-        // kill_on_drop ensures the child is sent SIGKILL if aivo panics or
-        // is SIGKILL'd before wait_for_process() can forward a graceful signal.
-        cmd.kill_on_drop(true);
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn {}", effective_command))?;
-        Ok(child)
+            .stderr(Stdio::inherit())
+            // SIGKILL the child if aivo panics or is killed before wait_for_process() can
+            // forward a graceful signal.
+            .kill_on_drop(true);
+        let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+        cmd.spawn()
+            .with_context(|| format!("Failed to spawn {program}"))
     }
 
     /// Waits for a child process while forwarding signals on Unix.
@@ -2172,6 +2180,30 @@ fn freshened_path_for_lookup() -> Option<std::ffi::OsString> {
 }
 
 /// Merge any freshened install dirs into the child's PATH, else inherit as-is.
+/// The tool invocation with its final variables; the spawn and the `--proxy` self-check share it.
+pub(crate) fn tool_command(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    env_unset: &[String],
+) -> Command {
+    // On Termux, musl-static aivo bypasses the `termux-exec` LD_PRELOAD shebang shim, so
+    // npm-installed CLIs (`#!/usr/bin/env node`) would fail execve(); rewrite the shebang here.
+    let (command, args) = match crate::services::termux_exec::rewrite_shebang(command, args) {
+        Some(rewritten) => rewritten,
+        None => (command.to_owned(), args.to_vec()),
+    };
+    let mut cmd = Command::new(command);
+    cmd.args(args).envs(env);
+    // After `.envs()` so a name in both ends up removed.
+    for name in env_unset {
+        cmd.env_remove(name);
+    }
+    // Propagates a PATH refreshed after a just-run install, without a racy global set_var.
+    apply_refreshed_path(&mut cmd);
+    cmd
+}
+
 fn apply_refreshed_path(cmd: &mut Command) {
     if let Some(fresh) = FRESHENED_PATH.get() {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
