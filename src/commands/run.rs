@@ -304,6 +304,7 @@ impl RunCommand {
         max_context: Option<String>,
         effort: Option<String>,
         review_model: Option<String>,
+        rc_proxy: bool,
     ) -> ExitCode {
         match self
             .execute_internal(
@@ -320,6 +321,7 @@ impl RunCommand {
                 max_context,
                 effort,
                 review_model,
+                rc_proxy,
             )
             .await
         {
@@ -344,6 +346,7 @@ impl RunCommand {
         max_context: Option<String>,
         effort: Option<String>,
         review_model: Option<String>,
+        rc_proxy: bool,
     ) -> anyhow::Result<ExitCode> {
         let mut model = model;
         let tool = match tool {
@@ -667,6 +670,7 @@ impl RunCommand {
             key_override,
             codex_effort,
             codex_slots,
+            rc_proxy,
         };
 
         if dry_run {
@@ -844,6 +848,12 @@ impl RunCommand {
         print_opt("-r, --refresh", "Bypass cache and fetch fresh model list");
         print_opt("--env <k=v>", "Inject environment variable");
         print_opt("--dry-run", "Print the resolved command without launching");
+        if is("claude") {
+            print_opt(
+                "--proxy",
+                "Keep Remote Control working with this key (needs a claude.ai login)",
+            );
+        }
         // grok is always routed — no --transparent.
         if tool != Some("grok") {
             print_opt(
