@@ -38,6 +38,13 @@ http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
 # No `io-std`: stdin/stdout go through `std::io`, not tokio's async stdio.
 tokio = { version = "1.43", features = ["rt", "macros", "process", "signal", "time", "fs", "net", "sync", "io-util"] }
+# Forward proxy (src/services/forward_proxy.rs): ring only, no aws-lc-rs.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -125,6 +132,7 @@ ctor = "1.0.9"
 # Test-only PNG *encoder* for image_optimize fixtures; decode ships zune-png.
 png = "0.17"
 tempfile = "3.0"
+proptest = "1"
 
 [profile.dev]
 debug = "line-tables-only"
