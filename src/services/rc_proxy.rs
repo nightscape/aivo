@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::errors::{CLIError, ErrorCategory};
 use crate::services::forward_proxy::{ANTHROPIC_ORIGIN, ForwardProxy, ForwardProxyConfig};
+use crate::services::session_store::ApiKey;
 
 /// Variables the proxy setup replaces; Bash-tool commands get the user's values back.
 pub(crate) const RESTORED_VARS: [&str; 5] = [
@@ -41,6 +42,55 @@ const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_CLAUDE_AI: &str =
     "--proxy needs a claude.ai subscription login (Remote Control requires one).";
 const LOGIN_HINT: &str = "Run `claude auth login --claudeai`, then retry.";
+
+/// Whose claude.ai login Remote Control runs on; inference always comes from the launch key.
+#[derive(Debug, Clone)]
+pub enum ControlPlane {
+    /// Claude Code's own login (`--proxy`).
+    OwnLogin,
+    /// A Claude login key's credential slot (`--proxy=<key>`).
+    LoginKey(Box<ApiKey>),
+}
+
+impl ControlPlane {
+    pub(crate) fn login_key(key: ApiKey) -> Result<Self> {
+        if !key.is_claude_login() {
+            return Err(user_error(
+                format!(
+                    "--proxy=<key> needs a Claude login key, and '{}' is not one.",
+                    key.display_name()
+                ),
+                "Add one with `aivo keys add <name> --login`, then pass its name to --proxy=.",
+            ));
+        }
+        Ok(Self::LoginKey(Box::new(key)))
+    }
+
+    /// How to fix a failed self-check: the login lives in a different store per variant.
+    pub(crate) fn login_hint(&self) -> String {
+        match self {
+            Self::OwnLogin => LOGIN_HINT.to_owned(),
+            Self::LoginKey(key) => format!(
+                "Log the Claude login key in again with `aivo keys reauth {}`, then retry.",
+                key.display_name()
+            ),
+        }
+    }
+}
+
+/// The inference target the proxy serves; `resolve_launch_context` runs it on the injector's
+/// output plus `--env`, before the launch writes anything.
+pub(crate) fn inference_endpoint(launch_env: &HashMap<String, String>) -> Result<(String, String)> {
+    let get = |var: &str| {
+        launch_env.get(var).cloned().ok_or_else(|| {
+            user_error(
+                format!("--proxy needs an inference key with an API endpoint, but the launch key sets no {var}."),
+                "Pass an inference key with -k <key>. Claude OAuth and Claude login keys talk to Anthropic directly; a login key goes in --proxy=<key>.",
+            )
+        })
+    };
+    Ok((get("ANTHROPIC_BASE_URL")?, get("ANTHROPIC_AUTH_TOKEN")?))
+}
 
 /// Variable changes for the Claude child. Everything in `set` is also pinned through `--settings`,
 /// which outranks the user's settings.json `env`.
@@ -196,8 +246,10 @@ struct Preflight {
 }
 
 /// Every refusal, shared by the launch and `--dry-run`. The launch variables win over the host's.
+/// `child_unset` names variables the child will not inherit, so they count as absent.
 fn preflight(
     child_env: &HashMap<String, String>,
+    child_unset: &[String],
     args: &[String],
     host: &Host,
 ) -> Result<Preflight> {
@@ -214,6 +266,7 @@ fn preflight(
             .filter(|(k, _)| USER_VARS.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone())),
     );
+    user.retain(|k, _| !child_unset.contains(k));
     refuse_existing_proxy(&user)?;
     let config_dir = match user.get(CONFIG_DIR_VAR) {
         Some(dir) => Some(PathBuf::from(dir)),
@@ -221,20 +274,7 @@ fn preflight(
     };
     refuse_settings_env(config_dir.as_deref(), &host.cwd)?;
 
-    let missing = |var: &str| {
-        user_error(
-            format!("--proxy needs an inference endpoint, but this key set no {var}."),
-            "Use a key that aivo routes to a provider (Claude OAuth keys talk to Anthropic directly).",
-        )
-    };
-    let base_url = child_env
-        .get("ANTHROPIC_BASE_URL")
-        .cloned()
-        .ok_or_else(|| missing("ANTHROPIC_BASE_URL"))?;
-    let token = child_env
-        .get("ANTHROPIC_AUTH_TOKEN")
-        .cloned()
-        .ok_or_else(|| missing("ANTHROPIC_AUTH_TOKEN"))?;
+    let (base_url, token) = inference_endpoint(child_env)?;
     Ok(Preflight {
         user,
         base_url,
@@ -300,7 +340,7 @@ impl RcSession {
             user,
             base_url,
             token,
-        } = preflight(child_env, args, host)?;
+        } = preflight(child_env, child_unset, args, host)?;
 
         let proxy = ForwardProxy::start(ForwardProxyConfig {
             inference_base_url: Url::parse(&base_url)
@@ -353,26 +393,27 @@ async fn write_private(path: &Path, content: String) -> Result<()> {
 /// `--dry-run` twin of `RcSession::start`: same refusals, no side effects, secrets redacted.
 pub(crate) fn preview(
     child_env: &mut HashMap<String, String>,
+    child_unset: &mut Vec<String>,
     args: &[String],
     host: &Host,
 ) -> Result<()> {
-    let Preflight { user, .. } = preflight(child_env, args, host)?;
+    let Preflight { user, .. } = preflight(child_env, child_unset, args, host)?;
     let plan = plan_child_env(
         &user,
         PROXY_PLACEHOLDER_URL,
         "<temp:aivo-rc-ca.pem>",
         "<temp:aivo-rc-restore-env.sh>",
     );
-    plan.apply(child_env, &mut Vec::new(), &mut HashMap::new());
+    plan.apply(child_env, child_unset, &mut HashMap::new());
     Ok(())
 }
 
 /// `claude auth status --json` must report the claude.ai login.
-pub(crate) fn check_auth_status(stdout: &str) -> Result<()> {
+pub(crate) fn check_auth_status(stdout: &str, hint: &str) -> Result<()> {
     let status: serde_json::Value = serde_json::from_str(stdout).map_err(|e| {
         user_error(
             format!("{NOT_CLAUDE_AI} Could not read `claude auth status --json`: {e}."),
-            LOGIN_HINT,
+            hint,
         )
     })?;
     match status.get("authMethod").and_then(|m| m.as_str()) {
@@ -382,13 +423,13 @@ pub(crate) fn check_auth_status(stdout: &str) -> Result<()> {
                 "{NOT_CLAUDE_AI} Current auth method: {}.",
                 other.unwrap_or("none")
             ),
-            LOGIN_HINT,
+            hint,
         )),
     }
 }
 
 /// Runs the prepared `claude auth status --json`; the command carries the child's variables.
-pub(crate) async fn self_check(mut command: Command) -> Result<()> {
+pub(crate) async fn self_check(mut command: Command, hint: &str) -> Result<()> {
     command
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -401,7 +442,7 @@ pub(crate) async fn self_check(mut command: Command) -> Result<()> {
             )
         })?
         .context("run claude auth status")?;
-    check_auth_status(&String::from_utf8_lossy(&output.stdout))
+    check_auth_status(&String::from_utf8_lossy(&output.stdout), hint)
 }
 
 #[cfg(test)]

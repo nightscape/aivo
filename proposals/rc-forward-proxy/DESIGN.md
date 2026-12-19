@@ -183,4 +183,12 @@ Stages (each shippable alone):
    - Blind tunnels connect directly and ignore a user's upstream proxy (consistent with D4).
    - WebSocket: not needed today. Remote Control in the experiment used only HTTP on
      api.anthropic.com (event POSTs, heartbeats, an SSE GET `…/worker/events/stream`).
-3. **D2 (c)** once Stage A of claude-account-pools lands.
+3. **D2 (c)**: `--proxy=<login key>`. The login key's slot supplies the control-plane identity;
+   `-k` (or the active key) supplies inference.
+   - Pre-test 2026-12-19, passed: `CLAUDE_SECURESTORAGE_CONFIG_DIR` set by hand to a Stage A slot,
+     then `aivo claude --proxy -k <AKI key>`. `claude auth status` reports `claude.ai` with the
+     slot and "not logged in" with an empty dir in its place. A phone message came back;
+     7 `/v1/messages` went to the inference key, Remote Control endpoints to Anthropic.
+   - `--proxy=<key>` with a key that is not a Claude login key: error.
+   - A Claude login key as the inference key under `--proxy`: error (its token cannot be served).
+   - The slot is finalized after exit (refreshed token saved), as for a plain login-key launch.

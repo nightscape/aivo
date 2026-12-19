@@ -251,7 +251,7 @@ pub struct LaunchOptions {
     /// Codex-family only: per-slot model overrides injected as `--config` pairs.
     pub codex_slots: CodexSlotModels,
     /// Claude only (`--proxy`): reach Anthropic through the Remote Control forward proxy.
-    pub rc_proxy: bool,
+    pub rc_proxy: Option<crate::services::rc_proxy::ControlPlane>,
 }
 
 /// Tool configuration including command and environment variables
@@ -269,6 +269,8 @@ pub struct PreparedLaunch {
     pub model: Option<String>,
     pub args: Vec<String>,
     pub env_vars: HashMap<String, String>,
+    /// Names removed from the child's inherited environment.
+    pub env_unset: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -410,9 +412,12 @@ impl AILauncher {
                 resolved.key.id.clone(),
             );
         }
+        if let Some(crate::services::rc_proxy::ControlPlane::LoginKey(login)) = &options.rc_proxy {
+            crate::services::environment_injector::insert_claude_login_carriers(&mut env, login);
+        }
         let mut runtime = prepare_runtime_env(options.tool, env, &self.session_store).await?;
         // Before `build_runtime_args`: the settings pin must not re-assert the base URL and token.
-        let _rc_session = if options.rc_proxy {
+        let _rc_session = if options.rc_proxy.is_some() {
             assert_eq!(options.tool, AIToolType::Claude, "--proxy is Claude-only");
             let session = crate::services::rc_proxy::RcSession::start(
                 &mut runtime.env,
@@ -625,13 +630,16 @@ impl AILauncher {
             }
         }
 
-        if options.rc_proxy {
-            crate::services::rc_proxy::self_check(tool_command(
-                &resolved.tool_config.command,
-                &["auth".to_owned(), "status".to_owned(), "--json".to_owned()],
-                &runtime.env,
-                &runtime.env_unset,
-            ))
+        if let Some(control_plane) = &options.rc_proxy {
+            crate::services::rc_proxy::self_check(
+                tool_command(
+                    &resolved.tool_config.command,
+                    &["auth".to_owned(), "status".to_owned(), "--json".to_owned()],
+                    &runtime.env,
+                    &runtime.env_unset,
+                ),
+                &control_plane.login_hint(),
+            )
             .await?;
         }
 
@@ -795,6 +803,10 @@ impl AILauncher {
     pub async fn prepare_launch(&self, options: &LaunchOptions) -> Result<PreparedLaunch> {
         let resolved = self.resolve_launch_context(options, false).await?;
         let mut env_vars = merge_preview_env(&resolved.tool_config.env_vars, options.env.as_ref());
+        let mut env_unset: Vec<String> = env_vars
+            .remove(crate::services::environment_injector::AIVO_INTERNAL_ENV_UNSET)
+            .map(|names| names.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
         let mut args = preview_args(
             options.tool,
             &options.args,
@@ -855,9 +867,29 @@ impl AILauncher {
             }
         }
 
-        if options.rc_proxy {
+        if let Some(control_plane) = &options.rc_proxy {
+            if let crate::services::rc_proxy::ControlPlane::LoginKey(login) = control_plane {
+                let slot = crate::services::claude_slot::Slot::for_key(
+                    self.session_store.config_dir(),
+                    &login.id,
+                )?;
+                env_vars.insert(
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+                    slot.env_value()?,
+                );
+                env_unset.extend(
+                    crate::services::claude_login::SHADOWING_ENV_VARS
+                        .iter()
+                        .map(|v| (*v).to_owned()),
+                );
+                notes.push(format!(
+                    "--proxy={}: Remote Control runs on that Claude login key's account (its credential slot); inference stays on this key",
+                    login.display_name()
+                ));
+            }
             crate::services::rc_proxy::preview(
                 &mut env_vars,
+                &mut env_unset,
                 &options.args,
                 &crate::services::rc_proxy::Host::current()?,
             )?;
@@ -874,6 +906,7 @@ impl AILauncher {
             model: resolved.model,
             args,
             env_vars,
+            env_unset,
             notes,
         })
     }
@@ -1050,6 +1083,13 @@ impl AILauncher {
             &model_limits,
             &options.claude_overrides,
         );
+        // Before the launch writes a login slot: a key the proxy cannot serve fails here.
+        if options.rc_proxy.is_some() {
+            crate::services::rc_proxy::inference_endpoint(&merge_preview_env(
+                &tool_config.env_vars,
+                options.env.as_ref(),
+            ))?;
+        }
         Ok(ResolvedLaunchContext {
             key,
             model,

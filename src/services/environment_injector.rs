@@ -108,6 +108,24 @@ pub(crate) const AIVO_INTERNAL_ENV_UNSET: &str = "_AIVO_INTERNAL_ENV_UNSET";
 pub(crate) const AIVO_CLAUDE_LOGIN_CREDS: &str = "AIVO_CLAUDE_LOGIN_CREDS";
 pub(crate) const AIVO_CLAUDE_LOGIN_KEY_ID: &str = "AIVO_CLAUDE_LOGIN_KEY_ID";
 
+/// `prepare_runtime_env` consumes these, writes the credential into the key's
+/// slot, and replaces them with CLAUDE_SECURESTORAGE_CONFIG_DIR. They never
+/// reach the child. The shadowing names join any unset list already present.
+pub(crate) fn insert_claude_login_carriers(env: &mut HashMap<String, String>, key: &ApiKey) {
+    assert!(key.is_claude_login(), "not a Claude login key: {}", key.id);
+    env.insert(
+        AIVO_CLAUDE_LOGIN_CREDS.to_string(),
+        key.key.as_str().to_string(),
+    );
+    env.insert(AIVO_CLAUDE_LOGIN_KEY_ID.to_string(), key.id.clone());
+    let shadowing = crate::services::claude_login::SHADOWING_ENV_VARS.join(",");
+    let unset = match env.remove(AIVO_INTERNAL_ENV_UNSET) {
+        Some(earlier) => format!("{earlier},{shadowing}"),
+        None => shadowing,
+    };
+    env.insert(AIVO_INTERNAL_ENV_UNSET.to_string(), unset);
+}
+
 /// Per-launch loopback auth token carrier. The same value is injected as the
 /// child's API key, read by `launch_runtime` into each router's
 /// `expected_token`, then stripped before spawn — so the child holds only the
@@ -428,18 +446,7 @@ impl EnvironmentInjector {
                  run.rs::resolve_claude_slots before reaching the injector"
             );
             let mut env = HashMap::new();
-            // `prepare_runtime_env` consumes these, writes the credential into
-            // the key's slot, and replaces them with
-            // CLAUDE_SECURESTORAGE_CONFIG_DIR. They never reach the child.
-            env.insert(
-                AIVO_CLAUDE_LOGIN_CREDS.to_string(),
-                key.key.as_str().to_string(),
-            );
-            env.insert(AIVO_CLAUDE_LOGIN_KEY_ID.to_string(), key.id.clone());
-            env.insert(
-                AIVO_INTERNAL_ENV_UNSET.to_string(),
-                crate::services::claude_login::SHADOWING_ENV_VARS.join(","),
-            );
+            insert_claude_login_carriers(&mut env, key);
             if let Some(model) = model {
                 let normalized = anthropic_native_model_name(model);
                 let anthropic_model = match overrides.max_context.as_deref() {

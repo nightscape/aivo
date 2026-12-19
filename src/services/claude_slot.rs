@@ -154,6 +154,16 @@ pub enum Storage {
     File,
 }
 
+/// Integration tests drive the real binary, whose key slots would otherwise land in the
+/// real macOS keychain. Only test builds read the override.
+fn key_slot_storage() -> Storage {
+    #[cfg(feature = "__internal_test_fast_crypto")]
+    if std::env::var_os("AIVO_TEST_CLAUDE_SLOT_FILE").is_some() {
+        return Storage::File;
+    }
+    Storage::Platform
+}
+
 pub struct Slot {
     dir: PathBuf,
     storage: Storage,
@@ -172,7 +182,7 @@ impl Slot {
     pub fn for_key(config_dir: &Path, key_id: &str) -> Result<Self> {
         Self::new(
             crate::services::paths::claude_slot_dir(config_dir, key_id),
-            Storage::Platform,
+            key_slot_storage(),
         )
     }
 

@@ -649,3 +649,265 @@ fn plugins_install_records_no_manifest_on_probe_failure() {
         "but the integrity pin is still recorded"
     );
 }
+
+/// A sandboxed aivo config holding one key of each kind `--proxy` must tell apart.
+struct ProxyFixture {
+    home: TempDir,
+    config_dir: PathBuf,
+    /// `CLAUDE_SECURESTORAGE_CONFIG_DIR` of the key named `login`.
+    slot: String,
+}
+
+const LOGIN_CREDS: &str = r#"{"oauth":{"accessToken":"at-secret","refreshToken":"rt-secret"},"accountUuid":"a","organizationUuid":"o","addedAt":"2026-01-01T00:00:00Z"}"#;
+
+impl ProxyFixture {
+    async fn new() -> Self {
+        use aivo::services::claude_login::CLAUDE_LOGIN_SENTINEL;
+        use aivo::services::claude_oauth::CLAUDE_OAUTH_SENTINEL;
+        use aivo::services::claude_slot::Slot;
+        use aivo::services::session_store::{ClaudeProviderProtocol, SessionStore};
+
+        let home = TempDir::new().unwrap();
+        let config_dir = home.path().join("aivo");
+        let store = SessionStore::with_path(config_dir.join("config.json"));
+        let add = |name, base_url, protocol, secret| {
+            let store = &store;
+            async move {
+                store
+                    .add_key_with_protocol(name, base_url, protocol, secret)
+                    .await
+                    .unwrap()
+            }
+        };
+        add(
+            "api",
+            "https://inference.invalid",
+            Some(ClaudeProviderProtocol::Anthropic),
+            "sk-inference-secret",
+        )
+        .await;
+        add(
+            "oauth",
+            CLAUDE_OAUTH_SENTINEL,
+            None,
+            r#"{"token":"sk-ant-oat-secret","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .await;
+        let login_id = add("login", CLAUDE_LOGIN_SENTINEL, None, LOGIN_CREDS).await;
+        let slot = Slot::for_key(&config_dir, &login_id)
+            .unwrap()
+            .env_value()
+            .unwrap();
+        Self {
+            home,
+            config_dir,
+            slot,
+        }
+    }
+
+    /// Key encryption is bound to $HOME, so the child shares this process's sandboxed one.
+    fn aivo(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(aivo_bin());
+        cmd.env("AIVO_TEST_FAST_CRYPTO_OK", "1")
+            .env("NO_COLOR", "1")
+            .env("AIVO_CONFIG_DIR", &self.config_dir)
+            .current_dir(self.home.path())
+            .args(args);
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+}
+
+/// Every `--proxy` form against both inference-key kinds, end to end through `--dry-run`.
+/// Example-based on purpose: each case spawns the binary, and the input space (flag form ×
+/// key kind) is small enough to enumerate whole.
+#[tokio::test]
+async fn proxy_takes_remote_control_from_a_login_key_and_inference_from_the_launch_key() {
+    let fx = ProxyFixture::new().await;
+
+    enum Expect {
+        Refused(&'static str),
+        Proxied { slot: bool },
+        Unproxied,
+    }
+    use Expect::*;
+    const NO_ENDPOINT: &str = "needs an inference key with an API endpoint";
+    let cases: &[(Option<&str>, &str, Expect)] = &[
+        (None, "api", Unproxied),
+        (Some("--proxy"), "api", Proxied { slot: false }),
+        (Some("--proxy"), "login", Refused(NO_ENDPOINT)),
+        (Some("--proxy"), "oauth", Refused(NO_ENDPOINT)),
+        (Some("--proxy=login"), "api", Proxied { slot: true }),
+        (Some("--proxy=login"), "login", Refused(NO_ENDPOINT)),
+        (Some("--proxy=login"), "oauth", Refused(NO_ENDPOINT)),
+        (
+            Some("--proxy=api"),
+            "api",
+            Refused("needs a Claude login key"),
+        ),
+        (Some("--proxy=missing"), "api", Refused("missing")),
+        (
+            Some("--proxy="),
+            "api",
+            Refused("needs a Claude login key name"),
+        ),
+    ];
+    for (proxy, inference, expect) in cases {
+        let out = fx
+            .aivo(&["claude", "-k", inference, "--dry-run"])
+            .args(proxy)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let case = format!("{proxy:?} -k {inference}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        for secret in ["secret", "AIVO_CLAUDE_LOGIN"] {
+            assert!(!stdout.contains(secret), "{secret} leaks: {case}");
+        }
+        let unset_line = stdout
+            .split("Unset:\n")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .unwrap_or("");
+        match expect {
+            Refused(reason) => {
+                assert_eq!(out.status.code(), Some(1), "{case}");
+                assert!(stderr.contains(reason), "{case}");
+            }
+            Unproxied => {
+                assert!(out.status.success(), "{case}");
+                assert!(!stdout.contains("HTTPS_PROXY="), "{case}");
+            }
+            Proxied { slot: with_slot } => {
+                assert!(out.status.success(), "{case}");
+                assert!(stdout.contains("HTTPS_PROXY="), "{case}");
+                assert!(!stdout.contains("ANTHROPIC_BASE_URL="), "{case}");
+                assert!(
+                    unset_line.split(' ').any(|v| v == "ANTHROPIC_BASE_URL"),
+                    "{case}"
+                );
+                let slot_line = format!("CLAUDE_SECURESTORAGE_CONFIG_DIR={}\n", fx.slot);
+                assert_eq!(stdout.contains(&slot_line), *with_slot, "{case}");
+                assert_eq!(
+                    stdout.contains("CLAUDE_SECURESTORAGE_CONFIG_DIR="),
+                    *with_slot,
+                    "{case}"
+                );
+                assert_eq!(
+                    unset_line.split(' ').any(|v| v == "CLAUDE_CONFIG_DIR"),
+                    *with_slot,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// The real launch path with a stub `claude`: carriers → slot → proxy → self-check → child.
+/// Example-based for the same reason as the dry-run test. Test builds only, because
+/// `AIVO_TEST_CLAUDE_SLOT_FILE` keeps the slot out of the real keychain only there.
+#[cfg(all(unix, feature = "__internal_test_fast_crypto"))]
+#[tokio::test]
+async fn proxy_launch_hands_claude_the_login_slot_and_never_the_credential() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = ProxyFixture::new().await;
+    let bin = fx.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dump = fx.home.path().join("child-env.txt");
+    // `auth status` reports the slot's login when a slot is set, else Claude Code's own.
+    let stub = bin.join("claude");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  if [ -n "$CLAUDE_SECURESTORAGE_CONFIG_DIR" ] && [ ! -s "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ]; then
+    echo '{"loggedIn":false,"authMethod":"none"}'
+  else
+    echo '{"loggedIn":true,"authMethod":"claude.ai"}'
+  fi
+  exit 0
+fi
+env > "$AIVO_TEST_CHILD_ENV"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let slot_file = PathBuf::from(&fx.slot).join(".credentials.json");
+
+    let launch = |args: &[&str]| {
+        let _ = std::fs::remove_file(&dump);
+        let mut cmd = fx.aivo(&["claude", "-m", "m1"]);
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .args(args)
+            .env("AIVO_TEST_CLAUDE_SLOT_FILE", "1")
+            .env("AIVO_TEST_CHILD_ENV", &dump)
+            .env("CLAUDE_CONFIG_DIR", fx.home.path().join("user-claude"))
+            .output()
+            .unwrap();
+        let child: std::collections::HashMap<String, String> = std::fs::read_to_string(&dump)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let case = format!(
+            "{args:?}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), child, case)
+    };
+
+    // Refusals come before the login key's slot is written.
+    for args in [
+        &["-k", "oauth", "--proxy=login"][..],
+        &["-k", "oauth", "--proxy"],
+        &["-k", "login", "--proxy"],
+    ] {
+        let (code, child, case) = launch(args);
+        assert_eq!(code, Some(1), "{case}");
+        assert!(child.is_empty(), "claude ran: {case}");
+        assert!(!slot_file.exists(), "slot written: {case}");
+    }
+
+    let (code, child, case) = launch(&["-k", "api", "--proxy"]);
+    assert_eq!(code, Some(0), "{case}");
+    assert!(child.contains_key("HTTPS_PROXY"), "{case}");
+    assert!(
+        !child.contains_key("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+        "{case}"
+    );
+    assert!(child.contains_key("CLAUDE_CONFIG_DIR"), "{case}");
+
+    let (code, child, case) = launch(&["-k", "api", "--proxy=login"]);
+    assert_eq!(code, Some(0), "{case}");
+    assert_eq!(
+        child.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+        Some(&fx.slot),
+        "{case}"
+    );
+    assert!(child.contains_key("HTTPS_PROXY"), "{case}");
+    for gone in [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+    ] {
+        assert!(!child.contains_key(gone), "{gone} reaches claude: {case}");
+    }
+    assert!(
+        !child.keys().any(|k| k.starts_with("AIVO_CLAUDE_LOGIN")),
+        "{case}"
+    );
+    assert!(
+        !child.values().any(|v| v.contains("secret")),
+        "a credential reaches claude: {case}"
+    );
+    let slot = std::fs::read_to_string(&slot_file).unwrap();
+    assert!(slot.contains("at-secret"), "slot not written: {case}");
+}

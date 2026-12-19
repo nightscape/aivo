@@ -835,6 +835,34 @@ async fn dispatch_run(
             key_override
         };
 
+        let rc_proxy = match rc_proxy {
+            None => None,
+            Some(None) => Some(services::rc_proxy::ControlPlane::OwnLogin),
+            Some(Some(name)) => {
+                if name.is_empty() {
+                    eprintln!(
+                        "{} --proxy= needs a Claude login key name, e.g. --proxy=<name>.",
+                        style::red("Error:")
+                    );
+                    process::exit(ExitCode::UserError.code());
+                }
+                let key = key_or_exit(
+                    resolve_key_override(
+                        &session_store,
+                        Some(&name),
+                        KeyLookupMode::RequireActiveOrPrompt,
+                        compat,
+                    )
+                    .await,
+                )
+                .expect("a named key resolves or exits");
+                match services::rc_proxy::ControlPlane::login_key(key) {
+                    Ok(control_plane) => Some(control_plane),
+                    Err(e) => process::exit(crate::errors::report(&e).code()),
+                }
+            }
+        };
+
         // Resolve model using last selection when no explicit flags given.
         // When -k is used without -m, normally force the model picker —
         // except under --dry-run, where the user just wants to see what

@@ -311,17 +311,31 @@ pub(crate) struct ExtractedFlags {
 /// `--proxy` is aivo's only for `aivo claude`, and only before the first `--`; every other
 /// tool (Gemini CLI has its own `--proxy <url>`) and everything after `--` is the tool's.
 /// `after_dashdash`: clap already consumed a leading `--`, so all of `args` follows it.
+///
+/// `None` = absent, `Some(None)` = `--proxy`, `Some(Some(key))` = `--proxy=<key>`; the last
+/// occurrence wins. Only the `=` form names a key: a separate word is Claude Code's prompt.
 pub(crate) fn take_proxy_flag(
     tool: Option<&str>,
     args: &[String],
     after_dashdash: bool,
-) -> (bool, Vec<String>) {
+) -> (Option<Option<String>>, Vec<String>) {
     if after_dashdash || tool.and_then(AIToolType::parse) != Some(AIToolType::Claude) {
-        return (false, args.to_vec());
+        return (None, args.to_vec());
     }
     let (head, tail) = args.split_at(args.iter().position(|a| a == "--").unwrap_or(args.len()));
-    let rest = head.iter().filter(|a| *a != "--proxy").chain(tail);
-    (head.iter().any(|a| a == "--proxy"), rest.cloned().collect())
+    let mut proxy = None;
+    let mut rest = Vec::with_capacity(args.len());
+    for arg in head {
+        if arg == "--proxy" {
+            proxy = Some(None);
+        } else if let Some(key) = arg.strip_prefix("--proxy=") {
+            proxy = Some(Some(key.to_owned()));
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    rest.extend_from_slice(tail);
+    (proxy, rest)
 }
 
 /// Strip a trailing `[<digits>m]` from the model name and lift it into
@@ -2379,6 +2393,9 @@ mod tests {
         ];
         let token = prop_oneof![
             Just("--proxy"),
+            Just("--proxy=rc-login"),
+            Just("--proxy=other"),
+            Just("--proxy="),
             Just("--"),
             Just("-p"),
             Just("--model"),
@@ -2387,6 +2404,13 @@ mod tests {
         ]
         .prop_map(String::from);
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let parse = |a: &str| -> Option<Option<String>> {
+            match a.strip_prefix("--proxy") {
+                Some("") => Some(None),
+                Some(eq) => eq.strip_prefix('=').map(|key| Some(key.to_owned())),
+                None => None,
+            }
+        };
         run(
             (tool, prop::collection::vec(token, 0..9), any::<bool>()),
             vec![
@@ -2399,27 +2423,40 @@ mod tests {
                 ),
                 (Some("claude"), strings(&["--proxy", "x"]), true),
                 (Some("claude"), strings(&["--proxy", "--proxy"]), false),
+                (
+                    Some("claude"),
+                    strings(&["--proxy=rc-login", "prompt"]),
+                    false,
+                ),
+                (
+                    Some("claude"),
+                    strings(&["--proxy=rc-login", "--proxy"]),
+                    false,
+                ),
+                (Some("claude"), strings(&["--proxy-x"]), false),
             ],
             |(tool, args, after_dashdash)| {
                 let (taken, rest) = take_proxy_flag(tool, &args, after_dashdash);
                 if tool != Some("claude") || after_dashdash {
-                    prop_assert!(!taken);
+                    prop_assert_eq!(taken, None);
                     prop_assert_eq!(rest, args);
                     return Ok(());
                 }
-                let without_proxy = |v: &[String]| -> Vec<String> {
-                    v.iter().filter(|a| *a != "--proxy").cloned().collect()
+                let split = |v: &[String]| -> (Vec<String>, Vec<String>) {
+                    let i = v.iter().position(|a| a == "--").unwrap_or(v.len());
+                    (v[..i].to_vec(), v[i..].to_vec())
                 };
-                let from_dashdash = |v: &[String]| -> Vec<String> {
-                    v.iter()
-                        .position(|a| a == "--")
-                        .map_or(vec![], |i| v[i..].to_vec())
-                };
-                prop_assert_eq!(taken, args.len() > rest.len());
-                prop_assert_eq!(without_proxy(&rest), without_proxy(&args));
-                prop_assert_eq!(from_dashdash(&rest), from_dashdash(&args));
-                let head = &rest[..rest.len() - from_dashdash(&rest).len()];
-                prop_assert!(!head.iter().any(|a| a == "--proxy"));
+                let (head, tail) = split(&args);
+                let (rest_head, rest_tail) = split(&rest);
+                prop_assert_eq!(taken, head.iter().filter_map(|a| parse(a)).next_back());
+                prop_assert_eq!(
+                    rest_head,
+                    head.iter()
+                        .filter(|a| parse(a).is_none())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                );
+                prop_assert_eq!(rest_tail, tail);
                 Ok(())
             },
         );

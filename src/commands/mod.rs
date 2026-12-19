@@ -141,6 +141,15 @@ pub(crate) fn print_launch_preview(plan: &PreparedLaunch) {
         }
     }
 
+    if !plan.env_unset.is_empty() {
+        let mut names = plan.env_unset.clone();
+        names.sort();
+        names.dedup();
+        println!();
+        println!("{}", style::bold("Unset:"));
+        println!("  {}", names.join(" "));
+    }
+
     if !plan.notes.is_empty() {
         println!();
         println!("{}", style::bold("Notes:"));

@@ -312,7 +312,7 @@ impl RunCommand {
         max_context: Option<String>,
         effort: Option<String>,
         review_model: Option<String>,
-        rc_proxy: bool,
+        rc_proxy: Option<crate::services::rc_proxy::ControlPlane>,
     ) -> ExitCode {
         match self
             .execute_internal(
@@ -354,7 +354,7 @@ impl RunCommand {
         max_context: Option<String>,
         effort: Option<String>,
         review_model: Option<String>,
-        rc_proxy: bool,
+        rc_proxy: Option<crate::services::rc_proxy::ControlPlane>,
     ) -> anyhow::Result<ExitCode> {
         let mut model = model;
         let tool = match tool {
@@ -858,8 +858,12 @@ impl RunCommand {
         print_opt("--dry-run", "Print the resolved command without launching");
         if is("claude") {
             print_opt(
-                "--proxy",
+                "--proxy[=<key>]",
                 "Keep Remote Control working with this key (needs a claude.ai login)",
+            );
+            print_opt(
+                "",
+                "=<key>: Remote Control runs on that Claude login key's account",
             );
         }
         // grok is always routed — no --transparent.

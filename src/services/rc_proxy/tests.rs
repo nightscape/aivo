@@ -17,6 +17,7 @@ const PINNED_VARS: [&str; 6] = [
     "NODE_EXTRA_CA_CERTS",
     "CLAUDE_ENV_FILE",
 ];
+const SLOT_VAR: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
 const PROXY_URL: &str = "http://aivo:pw@127.0.0.1:9";
 const USER_FILE_BODY: &str = "export HTTPS_PROXY=from-user-file\nexport AIVO_MARK=first\n";
 
@@ -92,7 +93,7 @@ fn child_sees_the_proxy_and_bash_commands_get_the_users_values_back() {
     );
 
     let fixed = vec![
-        (HashMap::new(), false, HashMap::new()),
+        (HashMap::new(), false, HashMap::new(), false),
         (
             RESTORED_VARS
                 .iter()
@@ -103,12 +104,13 @@ fn child_sees_the_proxy_and_bash_commands_get_the_users_values_back() {
                 .iter()
                 .map(|v| ((*v).to_owned(), "leak".to_owned()))
                 .collect(),
+            true,
         ),
     ];
     run(
-        (user_vars(), any::<bool>(), inference_vars()),
+        (user_vars(), any::<bool>(), inference_vars(), any::<bool>()),
         fixed,
-        |(mut shell, with_user_file, inherited_inference)| {
+        |(mut shell, with_user_file, inherited_inference, with_login_slot)| {
             if with_user_file {
                 shell.insert(USER_ENV_FILE_VAR.to_owned(), user_file.clone());
             }
@@ -124,12 +126,22 @@ fn child_sees_the_proxy_and_bash_commands_get_the_users_values_back() {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .into();
             let mut unset = Vec::new();
+            // What `prepare_claude_login_slot` leaves for `--proxy=<login key>`.
+            if with_login_slot {
+                launch.insert(SLOT_VAR.to_owned(), "/slot".to_owned());
+                unset.extend(
+                    crate::services::claude_login::SHADOWING_ENV_VARS
+                        .iter()
+                        .map(|v| (*v).to_owned()),
+                );
+            }
             plan.apply(&mut launch, &mut unset, &mut HashMap::new());
 
             let mut child: HashMap<String, String> = shell
                 .clone()
                 .into_iter()
                 .chain(inherited_inference)
+                .chain([(CONFIG_DIR_VAR.to_owned(), "/user-claude".to_owned())])
                 .collect();
             child.extend(launch);
             for name in &unset {
@@ -140,6 +152,11 @@ fn child_sees_the_proxy_and_bash_commands_get_the_users_values_back() {
                 prop_assert!(!child.contains_key(var), "{var} reaches the child");
             }
             prop_assert_eq!(child.get("ANTHROPIC_MODEL").map(String::as_str), Some("m"));
+            prop_assert_eq!(
+                child.get(SLOT_VAR).map(String::as_str),
+                with_login_slot.then_some("/slot")
+            );
+            prop_assert_eq!(child.contains_key(CONFIG_DIR_VAR), !with_login_slot);
             prop_assert_eq!(
                 child.get("HTTPS_PROXY").map(String::as_str),
                 Some(PROXY_URL)
@@ -277,7 +294,7 @@ fn only_a_claude_ai_login_passes_the_self_check() {
         |stdout| {
             let passes = serde_json::from_str::<serde_json::Value>(&stdout)
                 .is_ok_and(|v| v["authMethod"] == "claude.ai");
-            match check_auth_status(&stdout) {
+            match check_auth_status(&stdout, LOGIN_HINT) {
                 Ok(()) => prop_assert!(passes),
                 Err(e) => {
                     prop_assert!(!passes);
@@ -353,8 +370,8 @@ async fn self_check_runs_claude_with_the_child_variables() {
             &["ANTHROPIC_API_KEY".to_owned()],
         )
     };
-    self_check(check("claude.ai")).await.unwrap();
-    let err = self_check(check("api_key")).await.unwrap_err();
+    self_check(check("claude.ai"), LOGIN_HINT).await.unwrap();
+    let err = self_check(check("api_key"), LOGIN_HINT).await.unwrap_err();
     assert!(err.to_string().contains("api_key"), "{err}");
 }
 
@@ -488,7 +505,7 @@ fn settings_env_blocks_with_inference_or_proxy_keys_refuse_the_launch() {
                 }
                 _ => None,
             });
-            let result = preview(&mut endpoint_env(), &[], &host);
+            let result = preview(&mut endpoint_env(), &mut Vec::new(), &[], &host);
             match (result, first_offender) {
                 (Ok(()), None) => {}
                 (Err(e), Some((path, keys))) => {
@@ -511,11 +528,14 @@ fn settings_env_blocks_with_inference_or_proxy_keys_refuse_the_launch() {
 
 #[test]
 fn the_launch_config_dir_decides_which_user_settings_are_scanned() {
-    // (forbidden key lives in the custom dir, how CLAUDE_CONFIG_DIR is supplied)
+    // (forbidden key lives in the custom dir, how CLAUDE_CONFIG_DIR is supplied,
+    // the launch unsets it for the child as a login-key launch does)
     run(
-        (any::<bool>(), 0..4u8),
-        (0..8u8).map(|i| (i % 2 == 0, i / 2)).collect::<Vec<_>>(),
-        |(key_in_custom, source)| {
+        (any::<bool>(), 0..4u8, any::<bool>()),
+        (0..16u8)
+            .map(|i| (i % 2 == 0, (i / 2) % 4, i >= 8))
+            .collect::<Vec<_>>(),
+        |(key_in_custom, source, unset_for_child)| {
             let dir = tempfile::tempdir().unwrap();
             let custom = dir.path().join("custom");
             let decoy = dir.path().join("decoy");
@@ -537,8 +557,17 @@ fn the_launch_config_dir_decides_which_user_settings_are_scanned() {
             if source >= 2 {
                 launch.insert(CONFIG_DIR_VAR.to_owned(), custom.to_owned());
             }
-            let custom_is_scanned = source >= 1;
-            let result = preview(&mut launch, &[], &host_in(dir.path(), &host_vars));
+            let custom_is_scanned = source >= 1 && !unset_for_child;
+            let mut unset = Vec::new();
+            if unset_for_child {
+                unset.push(CONFIG_DIR_VAR.to_owned());
+            }
+            let result = preview(
+                &mut launch,
+                &mut unset,
+                &[],
+                &host_in(dir.path(), &host_vars),
+            );
             prop_assert_eq!(result.is_err(), key_in_custom == custom_is_scanned);
             Ok(())
         },
@@ -552,7 +581,7 @@ fn unreadable_settings_json_is_an_error_not_a_pass() {
     let path = host.cwd.join(".claude/settings.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "{not json").unwrap();
-    let err = preview(&mut endpoint_env(), &[], &host).unwrap_err();
+    let err = preview(&mut endpoint_env(), &mut Vec::new(), &[], &host).unwrap_err();
     assert!(format!("{err:#}").contains("parse"), "{err:#}");
 }
 
@@ -560,7 +589,7 @@ fn unreadable_settings_json_is_an_error_not_a_pass() {
 fn preview_shows_the_child_variables_as_the_launch_will_have_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut env = endpoint_env();
-    preview(&mut env, &[], &host_in(dir.path(), &[])).unwrap();
+    preview(&mut env, &mut Vec::new(), &[], &host_in(dir.path(), &[])).unwrap();
 
     for var in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"] {
         assert!(!env.contains_key(var), "{var}");
@@ -672,7 +701,7 @@ async fn start_and_preview_refuse_the_same_launches_and_leave_the_env_untouched(
             .err()
             .unwrap();
         let mut previewed = launch.clone();
-        let preview_err = preview(&mut previewed, &args, &host).unwrap_err();
+        let preview_err = preview(&mut previewed, &mut Vec::new(), &args, &host).unwrap_err();
 
         assert_eq!(
             exit_code_for_error(&start_err),
@@ -708,7 +737,12 @@ fn a_user_settings_flag_refuses_the_launch_in_either_form() {
         let passes_settings = args
             .iter()
             .any(|a| a == "--settings" || a.starts_with("--settings="));
-        let result = preview(&mut endpoint_env(), &args, &host_in(dir.path(), &[]));
+        let result = preview(
+            &mut endpoint_env(),
+            &mut Vec::new(),
+            &args,
+            &host_in(dir.path(), &[]),
+        );
         match result {
             Ok(()) => prop_assert!(!passes_settings),
             Err(e) => {
